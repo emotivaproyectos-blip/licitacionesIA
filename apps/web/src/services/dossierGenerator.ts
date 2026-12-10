@@ -5,6 +5,9 @@
  */
 
 import JSZip from 'jszip';
+import { formatOfferPrice, isValidOfferPrice } from './offerPricing.ts';
+import { getRupExemptModality, isRupCertificate } from './procurementModalities.ts';
+import { isUsableVaultAttachment, loadCompanyVault } from './companyVaultService.ts';
 
 export interface CompanyData {
   name: string;
@@ -24,6 +27,8 @@ export interface CompanyData {
   address?: string;
   legal_rep_name?: string;
   legal_rep_id?: string;
+  proponent_type?: 'natural' | 'juridica' | 'persona_natural' | 'persona_juridica';
+  has_secop_account?: boolean;
 }
 
 /**
@@ -64,6 +69,8 @@ export interface TenderData {
   unspsc_codes: string[];
   source_platform: 'SECOP_I' | 'SECOP_II';
   contract_type?: string;
+  modalidad_de_contratacion?: string;
+  is_minima_cuantia?: boolean;
   description?: string;
   process_url?: string;
   min_liquidity_required?: number;
@@ -110,11 +117,34 @@ export interface AttachedFileInfo {
   size?: number;
   uploadedAt?: string;
   isFromVault?: boolean;
+  vaultDocumentId?: string;
+  offerPrice?: number;
 }
 
 export interface SignedLetterInfo {
   file?: File | Blob;
   name: string;
+}
+
+const offerLetterIds = new Set(['letter', 'carta_oferta', 'carta_firmada', 'formatos_docx', 'formatos_firmados', 'signed_letter']);
+
+export function isOfferLetter(id: string, doc?: RequiredDossierDoc): boolean {
+  return offerLetterIds.has(id) || doc?.template_type === 'letter';
+}
+
+export function needsConfirmedOfferPrice(id: string, doc?: RequiredDossierDoc): boolean {
+  return isOfferLetter(id, doc) || id === 'economy' || id === 'propuesta_economica'
+    || doc?.template_type === 'economy' || doc?.category === 'economico';
+}
+
+export function isCurrentOfferAttachment(id: string, attachment: AttachedFileInfo, docs: RequiredDossierDoc[], price: number | null): boolean {
+  const priced = attachment.offerPrice !== undefined || needsConfirmedOfferPrice(id, docs.find(doc => doc.id === id));
+  return !priced || (price !== null && attachment.offerPrice === price);
+}
+
+export function findSignedOfferLetter(attachments: Record<string, AttachedFileInfo>, docs: RequiredDossierDoc[]) {
+  return Object.entries(attachments).find(([id, file]) =>
+    (file.file || file.fileDataUrl) && isOfferLetter(id, docs.find(doc => doc.id === id)));
 }
 
 /**
@@ -161,44 +191,50 @@ export function numeroALetrasCOP(amount: number): string {
     return output.trim();
   }
 
-  if (amount === 0) return 'CERO PESOS M/CTE.';
   const entero = Math.floor(amount);
-  const millones = Math.floor(entero / 1000000);
-  const miles = Math.floor((entero % 1000000) / 1000);
-  const resto = entero % 1000;
+  const centavos = Math.round((amount - entero) * 100);
 
-  let resultado = '';
-  if (millones > 0) {
-    if (millones === 1) resultado += 'UN MILLÓN ';
-    else resultado += convertirGrupo(millones) + ' MILLONES ';
-  }
-  if (miles > 0) {
-    if (miles === 1) resultado += 'UN MIL ';
-    else resultado += convertirGrupo(miles) + ' MIL ';
-  }
-  if (resto > 0) {
-    resultado += convertirGrupo(resto);
+  function convertirMiles(n: number): string {
+    const miles = Math.floor(n / 1000);
+    const prefijo = miles === 1 ? 'MIL' : miles > 1 ? `${convertirGrupo(miles)} MIL` : '';
+    return [prefijo, convertirGrupo(n % 1000)].filter(Boolean).join(' ');
   }
 
-  return `${resultado.trim()} PESOS MONEDA CORRIENTE (M/CTE.)`;
+  const billones = Math.floor(entero / 1e12);
+  const millones = Math.floor((entero % 1e12) / 1e6);
+  const resultado = [
+    billones === 1 ? 'UN BILLÓN' : billones > 1 ? `${convertirMiles(billones)} BILLONES` : '',
+    millones === 1 ? 'UN MILLÓN' : millones > 1 ? `${convertirMiles(millones)} MILLONES` : '',
+    convertirMiles(entero % 1e6),
+  ].filter(Boolean).join(' ') || 'CERO';
+
+  return `${resultado} ${entero === 1 ? 'PESO' : 'PESOS'}${centavos ? ` CON ${centavos}/100` : ''} MONEDA CORRIENTE (M/CTE.)`;
 }
 
 // -----------------------------------------------------------------------------
 // 1. GENERADOR DE CARTA DE PRESENTACIÓN DE LA OFERTA (ANEXO N° 1)
 // -----------------------------------------------------------------------------
-export function generateLetterOfOffer(company: CompanyData, tender: TenderData): string {
+// Los literales contienen el marcado. Cada interpolación se escribe como texto.
+function documentHtml(parts: TemplateStringsArray, ...values: unknown[]): string {
+  const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  return parts.reduce((html, part, index) => html + (index
+    ? String(values[index - 1] ?? '').replace(/[&<>"']/g, char => entities[char])
+    : '') + part, '');
+}
+
+export function generateLetterOfOffer(company: CompanyData, tender: TenderData, proposedBudget: number): string {
   const currentDate = new Date().toLocaleDateString('es-CO', {
     year: 'numeric',
     month: 'long',
     day: 'numeric'
   });
 
-  const proposedBudget = tender.budget_cop * 0.985;
   const budgetLetters = numeroALetrasCOP(proposedBudget);
 
-  return `<!DOCTYPE html>
+  return documentHtml`<!DOCTYPE html>
 <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta charset="utf-8">
   <title>Anexo 1 - Carta de Presentación de la Oferta</title>
   <style>
@@ -247,7 +283,7 @@ export function generateLetterOfOffer(company: CompanyData, tender: TenderData):
     </tr>
     <tr>
       <td class="label">VALOR TOTAL DE LA OFERTA:</td>
-      <td><strong>${formatCOP(proposedBudget)} COP</strong><br><small>(${budgetLetters})</small></td>
+      <td><strong>${formatOfferPrice(proposedBudget)} COP</strong><br><small>(${budgetLetters})</small></td>
     </tr>
   </table>
 
@@ -261,7 +297,9 @@ export function generateLetterOfOffer(company: CompanyData, tender: TenderData):
     <li>Conozco, acepto y me sujeto íntegramente a las condiciones, especificaciones técnicas, plazos, obligaciones y demás estipulaciones contenidas en el pliego de condiciones de este proceso.</li>
     <li>Ni mi representada, ni el suscrito, ni sus socios o directivos se encuentran incursos en causales de inhabilidad, incompatibilidad ni conflicto de interés previstas en la Constitución Política, la Ley 80 de 1993, Ley 1474 de 2011 ni demás normas vigentes.</li>
     <li>La presente propuesta tiene una validez de noventa (90) días calendario contados a partir de la fecha de cierre del proceso o por el término estipulado en los pliegos.</li>
-    <li>Nuestra empresa cuenta con la capacidad jurídica, técnica, operativa y financiera acreditada mediante Registro Único de Proponentes (RUP) para la ejecución satisfactoria del contrato.</li>
+    <li>${getRupExemptModality(tender)
+      ? 'Nuestra empresa acredita su capacidad para ejecutar el contrato con los soportes solicitados por la entidad, cuando corresponda.'
+      : 'Nuestra empresa cuenta con la capacidad jurídica, técnica, operativa y financiera acreditada mediante Registro Único de Proponentes (RUP) para la ejecución satisfactoria del contrato.'}</li>
     <li>Nos encontramos al día con el pago de aportes al Sistema Integral de Seguridad Social (Salud, Pensión, ARL) y Contribuciones Parafiscales (SENA, ICBF, Cajas de Compensación) de conformidad con el artículo 50 de la Ley 789 de 2002.</li>
     <li>Garantizamos la veracidad y autenticidad de todos los documentos e información suministrada en la presente postulación.</li>
   </ol>
@@ -292,6 +330,7 @@ export function generateLetterOfOffer(company: CompanyData, tender: TenderData):
 // 2. GENERADOR DE MATRIZ DE CAPACIDAD FINANCIERA Y EXPERIENCIA RUP
 // -----------------------------------------------------------------------------
 export function generateFinancialMatrix(company: CompanyData, tender: TenderData): string {
+  const rupExempt = getRupExemptModality(tender);
   const liquidityRatio = company.current_liabilities > 0 
     ? (company.current_assets / company.current_liabilities) 
     : 0;
@@ -307,11 +346,12 @@ export function generateFinancialMatrix(company: CompanyData, tender: TenderData
   const passesDebt = debtRatio <= maxDebt;
   const passesExp = company.smmlv_experience >= minSmmlv;
 
-  return `<!DOCTYPE html>
+  return documentHtml`<!DOCTYPE html>
 <html>
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta charset="utf-8">
-  <title>Matriz de Capacidad Financiera y Experiencia RUP</title>
+  <title>Matriz de Capacidad Financiera y Experiencia${rupExempt ? '' : ' RUP'}</title>
   <style>
     body { font-family: 'Calibri', 'Arial', sans-serif; font-size: 10.5pt; line-height: 1.35; color: #0f172a; margin: 35px; }
     h1 { font-size: 13pt; text-align: center; text-transform: uppercase; font-weight: bold; margin-bottom: 5px; color: #1e3a8a; }
@@ -325,7 +365,7 @@ export function generateFinancialMatrix(company: CompanyData, tender: TenderData
   </style>
 </head>
 <body>
-  <h1>MATRIZ DE HABILITACIÓN FINANCIERA Y TÉCNICA RUP</h1>
+  <h1>MATRIZ DE HABILITACIÓN FINANCIERA Y TÉCNICA${rupExempt ? '' : ' RUP'}</h1>
   <p style="text-align: center; color: #64748b; font-size: 9.5pt; margin-top: 0;">Proceso: ${tender.process_number} • Entidad: ${tender.entity_name}</p>
 
   <div class="header-info">
@@ -333,7 +373,7 @@ export function generateFinancialMatrix(company: CompanyData, tender: TenderData
     <strong>Plataforma:</strong> ${tender.source_platform.replace('_', ' ')} | <strong>Presupuesto Oficial:</strong> ${formatCOP(tender.budget_cop)} COP (${tender.budget_smmlv} SMMLV)
   </div>
 
-  <h2>1. ESTADOS FINANCIEROS AUDITADOS (RUP)</h2>
+  <h2>1. ESTADOS FINANCIEROS${rupExempt ? ' DECLARADOS' : ' AUDITADOS (RUP)'}</h2>
   <table class="table-data">
     <thead>
       <tr>
@@ -398,8 +438,8 @@ export function generateFinancialMatrix(company: CompanyData, tender: TenderData
         <td class="${passesDebt ? 'pass' : 'fail'}">${passesDebt ? 'CUMPLE (Habilitado)' : 'NO CUMPLE'}</td>
       </tr>
       <tr>
-        <td><strong>Experiencia RUP (SMMLV)</strong></td>
-        <td>Sumatoria Contratos RUP</td>
+        <td><strong>Experiencia${rupExempt ? '' : ' RUP'} (SMMLV)</strong></td>
+        <td>${rupExempt ? 'Contratos y certificaciones aportados' : 'Sumatoria Contratos RUP'}</td>
         <td>&ge; ${minSmmlv.toFixed(1)} SMMLV</td>
         <td><strong>${company.smmlv_experience.toFixed(1)} SMMLV</strong></td>
         <td class="${passesExp ? 'pass' : 'fail'}">${passesExp ? 'CUMPLE (Habilitado)' : 'FALTANTE EN SMMLV'}</td>
@@ -412,7 +452,7 @@ export function generateFinancialMatrix(company: CompanyData, tender: TenderData
     <thead>
       <tr>
         <th>Clasificación Exigida por la Entidad</th>
-        <th>Códigos Registrados en RUP Empresa</th>
+        <th>${rupExempt ? 'Códigos declarados por la empresa' : 'Códigos registrados en RUP de la empresa'}</th>
         <th>Estado de Correspondencia</th>
       </tr>
     </thead>
@@ -426,7 +466,7 @@ export function generateFinancialMatrix(company: CompanyData, tender: TenderData
   </table>
 
   <p style="margin-top: 30px; font-size: 9pt; color: #475569;">
-    Certificación expedida conforme a las cifras oficiales asentadas en el Certificado de Registro Único de Proponentes (RUP) con corte al último ejercicio fiscal.
+    ${rupExempt ? 'Formato preliminar. Verifique los indicadores, la experiencia y los soportes que solicita la entidad.' : 'Certificación expedida conforme a las cifras oficiales asentadas en el Certificado de Registro Único de Proponentes (RUP) con corte al último ejercicio fiscal.'}
   </p>
 </body>
 </html>`;
@@ -436,9 +476,10 @@ export function generateFinancialMatrix(company: CompanyData, tender: TenderData
 // 3. GENERADOR DE CHECKLIST DE DOCUMENTOS HABILITANTES SECOP
 // -----------------------------------------------------------------------------
 export function generateChecklistDoc(company: CompanyData, tender: TenderData): string {
-  return `<!DOCTYPE html>
+  return documentHtml`<!DOCTYPE html>
 <html>
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta charset="utf-8">
   <title>Checklist de Documentos Habilitantes</title>
   <style>
@@ -481,10 +522,10 @@ export function generateChecklistDoc(company: CompanyData, tender: TenderData): 
       </tr>
       <tr>
         <td>3</td>
-        <td>Certificado RUP Vigente y en Firme</td>
-        <td>Decreto 1082 de 2015</td>
-        <td class="checked">[ √ ] LISTO</td>
-        <td>${company.smmlv_experience} SMMLV Acreditados</td>
+        <td>Certificado RUP</td>
+        <td>Ley 1150 de 2007, artículo 6</td>
+        <td>${getRupExemptModality(tender) ? 'NO APLICA' : 'POR VERIFICAR'}</td>
+        <td>${getRupExemptModality(tender) ? 'Modalidad exceptuada del RUP' : 'Verifique el certificado que corresponda'}</td>
       </tr>
       <tr>
         <td>4</td>
@@ -544,18 +585,13 @@ export function generateChecklistDoc(company: CompanyData, tender: TenderData): 
 // -----------------------------------------------------------------------------
 // 4. GENERADOR DE PROPUESTA ECONÓMICA Y DESGLOSE DE COSTOS
 // -----------------------------------------------------------------------------
-export function generateEconomicProposal(company: CompanyData, tender: TenderData): string {
-  const baseBudget = tender.budget_cop * 0.985;
-  const costDirect = baseBudget * 0.70;
-  const admin = baseBudget * 0.15;
-  const imprevistos = baseBudget * 0.05;
-  const utilidad = baseBudget * 0.10;
-
-  return `<!DOCTYPE html>
+export function generateEconomicProposal(company: CompanyData, tender: TenderData, offerPrice: number): string {
+  return documentHtml`<!DOCTYPE html>
 <html>
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta charset="utf-8">
-  <title>Propuesta Económica Desglosada</title>
+  <title>Propuesta Económica</title>
   <style>
     body { font-family: 'Calibri', 'Arial', sans-serif; font-size: 10.5pt; line-height: 1.4; color: #0f172a; margin: 35px; }
     h1 { font-size: 13pt; text-align: center; text-transform: uppercase; font-weight: bold; color: #1e3a8a; }
@@ -566,53 +602,31 @@ export function generateEconomicProposal(company: CompanyData, tender: TenderDat
   </style>
 </head>
 <body>
-  <h1>FORMULARIO DE PROPUESTA ECONÓMICA Y DESGLOSE DE COSTOS</h1>
+  <h1>PROPUESTA ECONÓMICA</h1>
   <p><strong>Proceso:</strong> ${tender.process_number} | <strong>Entidad Contratante:</strong> ${tender.entity_name}<br>
   <strong>Proponente:</strong> ${company.name} | <strong>NIT:</strong> ${company.nit}</p>
 
   <table>
     <thead>
       <tr>
-        <th>Componente / Ítem de la Oferta</th>
-        <th>Porcentaje (%)</th>
+        <th>Concepto</th>
         <th>Valor en Pesos ($ COP)</th>
       </tr>
     </thead>
     <tbody>
-      <tr>
-        <td>Costos Directos (Personal, Infraestructura, Operación)</td>
-        <td>70.0%</td>
-        <td>${formatCOP(costDirect)} COP</td>
-      </tr>
-      <tr>
-        <td>Administración (A)</td>
-        <td>15.0%</td>
-        <td>${formatCOP(admin)} COP</td>
-      </tr>
-      <tr>
-        <td>Imprevistos (I)</td>
-        <td>5.0%</td>
-        <td>${formatCOP(imprevistos)} COP</td>
-      </tr>
-      <tr>
-        <td>Utilidad (U)</td>
-        <td>10.0%</td>
-        <td>${formatCOP(utilidad)} COP</td>
-      </tr>
       <tr class="total-row">
-        <td>VALOR TOTAL PROPUESTO (A.I.U. e Impuestos Incluidos)</td>
-        <td>100.0%</td>
-        <td>${formatCOP(baseBudget)} COP</td>
+        <td>VALOR TOTAL CONFIRMADO POR EL PROPONENTE</td>
+        <td>${formatOfferPrice(offerPrice)} COP</td>
       </tr>
     </tbody>
   </table>
 
   <p style="margin-top: 15px;">
-    <strong>VALOR EN LETRAS:</strong> ${numeroALetrasCOP(baseBudget)}
+    <strong>VALOR EN LETRAS:</strong> ${numeroALetrasCOP(offerPrice)}
   </p>
 
   <p style="font-size: 9pt; color: #64748b; margin-top: 25px;">
-    Esta propuesta incluye todos los costos directos, indirectos, impuestos, tasas, contribuciones y gravámenes de ley necesarios para el debido cumplimiento del objeto contractual.
+    Diligencie la lista de precios por ítem, los impuestos y el desglose de costos que solicite la entidad en el formulario oficial. Verifique que su total coincida con el valor confirmado.
   </p>
 </body>
 </html>`;
@@ -628,9 +642,10 @@ export function generateIntegrityCert(company: CompanyData, tender: TenderData):
     day: 'numeric'
   });
 
-  return `<!DOCTYPE html>
+  return documentHtml`<!DOCTYPE html>
 <html>
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta charset="utf-8">
   <title>Certificado de Inhabilidades e Incompatibilidades</title>
   <style>
@@ -693,9 +708,10 @@ export function generateMipymeCert(company: CompanyData, tender: TenderData): st
     day: 'numeric'
   });
 
-  return `<!DOCTYPE html>
+  return documentHtml`<!DOCTYPE html>
 <html>
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta charset="utf-8">
   <title>Certificación Mipyme e Industria Nacional</title>
   <style>
@@ -751,9 +767,10 @@ export function generateMipymeCert(company: CompanyData, tender: TenderData): st
 // 7. GENERADOR DE MATRIZ DE RIESGOS (PARA OBRAS O SERVICIOS)
 // -----------------------------------------------------------------------------
 export function generateRiskMatrixDoc(company: CompanyData, tender: TenderData): string {
-  return `<!DOCTYPE html>
+  return documentHtml`<!DOCTYPE html>
 <html>
 <head>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <meta charset="utf-8">
   <title>Matriz de Asignación de Riesgos</title>
   <style>
@@ -818,7 +835,8 @@ export function generateRiskMatrixDoc(company: CompanyData, tender: TenderData):
 // -----------------------------------------------------------------------------
 // 8. GUÍA DE RADICACIÓN EN SECOP
 // -----------------------------------------------------------------------------
-export function generateInstructions(company: CompanyData, tender: TenderData): string {
+export function generateInstructions(company: CompanyData, tender: TenderData, offerPrice: number): string {
+  const rupExempt = getRupExemptModality(tender);
   const isSecop1 = tender.source_platform === 'SECOP_I';
 
   return `================================================================================
@@ -838,7 +856,7 @@ ${isSecop1 ? `1. INGRESO A SECOP I (contratos.gov.co):
 
 2. PREPARACIÓN DOCUMENTAL:
    - Utilice la "Carta de Presentación Firmada (Anexo N° 1)" adjunta en este expediente.
-   - Adjunte el Certificado RUP, Estados Financieros y Póliza de Seriedad.
+   - ${rupExempt ? 'Adjunte los soportes solicitados por la entidad.' : 'Adjunte el Certificado RUP, Estados Financieros y Póliza de Seriedad.'}
 
 3. RADICACIÓN FÍSICA / ELECTRÓNICA:
    - Radique la propuesta en la ventanilla única de la entidad o al correo oficial antes de la fecha límite.` : `1. INGRESO A SECOP II (community.secop.gov.co):
@@ -849,12 +867,12 @@ ${isSecop1 ? `1. INGRESO A SECOP I (contratos.gov.co):
    - Haga clic en el botón "Crear Oferta" o "Participar en el Proceso".
    - En la sección "Cuestionario / Anexos", adjunte los archivos generados en este expediente:
      * Anexo 1 - Carta de Presentación Oficial Firmada.
-     * Matriz de Capacidad Financiera y RUP.
+     * ${rupExempt ? 'Soportes financieros y de experiencia que solicite la entidad.' : 'Matriz de Capacidad Financiera y RUP.'}
      * Póliza de Seriedad y Certificado de Existencia y Representación Legal.
      * Formulario de Propuesta Económica.
 
 3. CONFIRMACIÓN Y ENVÍO:
-   - Valide el formulario económico con el valor propuesto: ${formatCOP(tender.budget_cop * 0.985)} COP.
+   - Valide el formulario económico con el valor confirmado: ${formatOfferPrice(offerPrice)} COP.
    - Haga clic en "Presentar Oferta" y descargue el Comprobante de Radicación de SECOP II.`}
 
 ================================================================================
@@ -964,7 +982,7 @@ export function getTenderRequiredDocuments(tender: TenderData, company?: Company
 
   const isObra = contractType.includes('obra') || title.includes('obra') || title.includes('construc') || title.includes('mantenimiento');
   const isConsultoria = contractType.includes('consultor') || contractType.includes('interventor') || title.includes('consultor');
-  const isMinimaCuantia = contractType.includes('mínima') || contractType.includes('minima') || (tender as any).is_minima_cuantia || budget < 50_000_000;
+  const isMinimaCuantia = getRupExemptModality(tender) === 'minima_cuantia';
   const isPersonaNatural = (company as any)?.proponent_type === 'persona_natural' || (company as any)?.proponent_type === 'natural';
   const currentDateStr = new Date().toISOString().slice(0, 10);
 
@@ -1001,7 +1019,7 @@ export function getTenderRequiredDocuments(tender: TenderData, company?: Company
         template_type: 'economy',
         filename: `02_Propuesta_Economica_${processNum}.doc`,
         legal_basis: 'Decreto 1082 de 2015 - Selección por Menor Precio',
-        description: `Desglose económico oficial por ${formatCOP(budget * 0.985)} COP.`,
+        description: 'Valor confirmado por el proponente y verificación de la lista de precios oficial.',
         source_reference: 'Invitación Pública SECOP II - Formulario Económico',
         proponent_evidence: `Presupuesto oficial referencial: ${formatCOP(budget)} COP`,
         missing_info: 'Revisión final de ítems y precios unitarios',
@@ -1236,16 +1254,16 @@ export function getTenderRequiredDocuments(tender: TenderData, company?: Company
     },
     {
       id: 'economy',
-      title: 'Propuesta Económica Desglosada (A.I.U. e IVA)',
+      title: 'Propuesta Económica',
       category: 'economico',
       mandatory: true,
       source: 'agent_generated',
       template_type: 'economy',
       filename: `03_Propuesta_Economica_${processNum}.doc`,
       legal_basis: 'Manual de Formulación Económica Colombia Compra Eficiente',
-      description: `Desglose económico oficial por ${formatCOP(budget * 0.985)} COP.`,
+      description: 'Valor confirmado por el proponente y verificación del formulario económico oficial.',
       source_reference: 'Pliego de Condiciones - Formulario Económico',
-      proponent_evidence: `Valor estimado: ${formatCOP(budget * 0.985)} COP`,
+      proponent_evidence: `Presupuesto oficial referencial: ${formatCOP(budget)} COP`,
       missing_info: 'Verificación de costos unitarios e impuestos aplicables',
       preliminary_status: 'cumple preliminarmente',
       review_date: currentDateStr,
@@ -1426,7 +1444,25 @@ export function getTenderRequiredDocuments(tender: TenderData, company?: Company
     });
   }
 
-  return docs;
+  return applyDossierRupExemption(tender, docs);
+}
+
+export function applyDossierRupExemption(tender: TenderData, documents: RequiredDossierDoc[]): RequiredDossierDoc[] {
+  const exempt = getRupExemptModality(tender);
+  if (!exempt) return documents;
+  return documents.filter(doc => doc.source === 'pliego_reference' || doc.preliminary_status === 'no aplica'
+    || ![doc.id, doc.title, doc.filename].some(isRupCertificate)).map(doc => {
+    if (doc.template_type !== 'matrix' || !/\brup\b/i.test(doc.title)) return doc;
+    return {
+      ...doc,
+      title: 'Matriz de capacidad financiera y técnica',
+      filename: doc.filename.replace(/_RUP(?=_|\.)/i, ''),
+      legal_basis: 'Documentos de la convocatoria',
+      description: 'Revisa los requisitos de capacidad y los soportes que solicita la entidad.',
+      proponent_evidence: undefined,
+      missing_info: 'Validar los soportes que solicite la entidad',
+    };
+  });
 }
 
 // -----------------------------------------------------------------------------
@@ -1435,37 +1471,28 @@ export function getTenderRequiredDocuments(tender: TenderData, company?: Company
 export async function generateDossierZip(
   company: CompanyData, 
   tender: TenderData, 
-  options?: {
+  options: {
+    offerPrice: number;
     signedLetter?: SignedLetterInfo | null;
     attachedFiles?: Record<string, AttachedFileInfo>;
     customDocs?: RequiredDossierDoc[];
-  } | SignedLetterInfo | null
+    accountId?: string;
+  }
 ): Promise<Blob> {
+  const { offerPrice, signedLetter: signedLetterInfo, attachedFiles: attachedMap = {}, customDocs } = options;
+  if (!isValidOfferPrice(offerPrice, tender.budget_cop)) {
+    throw new Error('Confirma un precio válido antes de generar el expediente.');
+  }
   const zip = new JSZip();
   const folderName = `Expediente_${tender.process_number.replace(/[^a-zA-Z0-9_-]/g, '_')}_${company.name.replace(/[^a-zA-Z0-9]/g, '_')}`;
   const root = zip.folder(folderName) || zip;
 
-  // Manejo de compatibilidad con firma previa o nuevo formato
-  let signedLetterInfo: SignedLetterInfo | null = null;
-  let attachedMap: Record<string, AttachedFileInfo> = {};
-  let docsList: RequiredDossierDoc[] = [];
-
-  if (options && 'name' in options && !('attachedFiles' in options)) {
-    signedLetterInfo = options as SignedLetterInfo;
-    docsList = getTenderRequiredDocuments(tender, company);
-  } else if (options) {
-    signedLetterInfo = (options as any).signedLetter || null;
-    attachedMap = (options as any).attachedFiles || {};
-    docsList = (options as any).customDocs && (options as any).customDocs.length > 0 
-      ? (options as any).customDocs 
-      : getTenderRequiredDocuments(tender, company);
-  } else {
-    docsList = getTenderRequiredDocuments(tender, company);
-  }
+  const docsList = customDocs?.length ? applyDossierRupExemption(tender, customDocs) : getTenderRequiredDocuments(tender, company);
+  const vault = loadCompanyVault(company.nit, options.accountId);
 
   // Carpetas estructuradas
   const folderJuridico = root.folder('01_Documentos_Juridicos');
-  const folderFinanciero = root.folder('02_Documentos_Financieros_y_RUP');
+  const folderFinanciero = root.folder(getRupExemptModality(tender) ? '02_Documentos_Financieros' : '02_Documentos_Financieros_y_RUP');
   const folderTecnico = root.folder('03_Propuesta_Tecnica_y_Experiencia');
   const folderEconomico = root.folder('04_Propuesta_Economica');
   const folderAnexos = root.folder('05_Soportes_y_Garantias');
@@ -1474,14 +1501,14 @@ export async function generateDossierZip(
   for (const doc of docsList) {
     if (doc.source === 'agent_generated') {
       let content = '';
-      if (doc.template_type === 'letter' || doc.id === 'letter') {
-        content = generateLetterOfOffer(company, tender);
+      if (isOfferLetter(doc.id, doc)) {
+        content = generateLetterOfOffer(company, tender, offerPrice);
         if (folderJuridico) folderJuridico.file(doc.filename, content);
       } else if (doc.template_type === 'matrix' || doc.id === 'matrix') {
         content = generateFinancialMatrix(company, tender);
         if (folderFinanciero) folderFinanciero.file(doc.filename, content);
-      } else if (doc.template_type === 'economy' || doc.id === 'economy') {
-        content = generateEconomicProposal(company, tender);
+      } else if (doc.template_type === 'economy' || doc.id === 'economy' || doc.id === 'propuesta_economica') {
+        content = generateEconomicProposal(company, tender, offerPrice);
         if (folderEconomico) folderEconomico.file(doc.filename, content);
       } else if (doc.template_type === 'integrity' || doc.id === 'integrity') {
         content = generateIntegrityCert(company, tender);
@@ -1500,20 +1527,19 @@ export async function generateDossierZip(
   }
 
   // Procesar carta firmada
-  if (signedLetterInfo) {
+  if (signedLetterInfo?.file) {
     const ext = signedLetterInfo.name.includes('.') ? signedLetterInfo.name.split('.').pop() : 'pdf';
-    const payload = signedLetterInfo.file || new Blob([`Carta de presentacion firmada oficial: ${signedLetterInfo.name}`], { type: 'application/pdf' });
-    if (folderJuridico) {
-      folderJuridico.file(`01_Anexo_1_Carta_Presentacion_Firmada.${ext}`, payload);
-    }
+    if (folderJuridico) folderJuridico.file(`01_Anexo_1_Carta_Presentacion_Firmada.${ext}`, signedLetterInfo.file);
   }
 
   // Procesar archivos adjuntos del usuario o vinculados de la bóveda
   for (const [docId, attachInfo] of Object.entries(attachedMap)) {
-    if (!attachInfo) continue;
-    const payload = attachInfo.file || 
-      (attachInfo.fileDataUrl ? dataUrlToBlob(attachInfo.fileDataUrl) : null) || 
-      new Blob([`Documento oficial de ${attachInfo.name} para ${company.name}`], { type: 'application/pdf' });
+    if (!attachInfo || !isCurrentOfferAttachment(docId, attachInfo, docsList, offerPrice)
+      || !isUsableVaultAttachment(attachInfo, vault)
+      || (getRupExemptModality(tender) && isRupCertificate(docId))) continue;
+    if (isOfferLetter(docId, docsList.find(doc => doc.id === docId)) && signedLetterInfo?.file === attachInfo.file && attachInfo.file) continue;
+    const payload = attachInfo.file || (attachInfo.fileDataUrl ? dataUrlToBlob(attachInfo.fileDataUrl) : null);
+    if (!payload) continue;
     
     const targetDoc = docsList.find(d => d.id === docId);
     const cat = targetDoc ? targetDoc.category : 'juridico';
@@ -1533,7 +1559,7 @@ export async function generateDossierZip(
   }
 
   // Agregar Checklist maestro e Instrucciones de radicación
-  root.file('00_INSTRUCCIONES_RADICACION_SECOP.txt', generateInstructions(company, tender));
+  root.file('00_INSTRUCCIONES_RADICACION_SECOP.txt', generateInstructions(company, tender, offerPrice));
   root.file('00_Checklist_Maestro_Habilitacion.doc', generateChecklistDoc(company, tender));
 
   return await zip.generateAsync({ type: 'blob' });

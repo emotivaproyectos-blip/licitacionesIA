@@ -9,8 +9,9 @@ import time
 import asyncio
 from typing import Optional, Dict, List
 from collections import deque
+from uuid import uuid4
 from fastapi import Request, HTTPException, Response
-from app.core.cache import cache_manager, HAS_REDIS
+from app.core.cache import cache_manager
 
 
 class InMemoryRateLimiter:
@@ -27,15 +28,6 @@ class InMemoryRateLimiter:
         now = time.time()
         window_start = now - window_seconds
 
-        if client_id not in self._clients:
-            self._clients[client_id] = deque()
-
-        queue = self._clients[client_id]
-
-        # Eliminar timestamps fuera de la ventana
-        while queue and queue[0] < window_start:
-            queue.popleft()
-
         # Limpieza periódica para evitar fugas de memoria
         self._cleanup_counter += 1
         if self._cleanup_counter > 500:
@@ -44,6 +36,9 @@ class InMemoryRateLimiter:
             for k in to_remove:
                 del self._clients[k]
 
+        queue = self._clients.setdefault(client_id, deque())
+        while queue and queue[0] < window_start:
+            queue.popleft()
         current_count = len(queue)
         if current_count >= limit:
             oldest = queue[0] if queue else now
@@ -58,6 +53,14 @@ class InMemoryRateLimiter:
 
 in_memory_limiter = InMemoryRateLimiter()
 
+_RESERVE_REQUEST = """
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+local count = redis.call('ZCARD', KEYS[1])
+if count >= tonumber(ARGV[2]) then return -1 end
+redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return count + 1
+"""
 
 class RateLimiter:
     """
@@ -71,14 +74,12 @@ class RateLimiter:
         self.tag = tag
 
     async def __call__(self, request: Request, response: Response):
-        # Obtener IP del cliente (soporta proxies / Cloudflare / Nginx)
-        forwarded_for = request.headers.get("x-forwarded-for")
-        if forwarded_for:
-            client_ip = forwarded_for.split(",")[0].strip()
-        else:
-            client_ip = request.client.host if request.client else "127.0.0.1"
+        # Uvicorn solo reemplaza request.client para proxies de confianza.
+        client_ip = request.client.host if request.client else "unknown"
+        return await self.enforce(f"ip:{client_ip}", response)
 
-        client_key = f"{self.tag}:{client_ip}"
+    async def enforce(self, principal: str, response: Response):
+        client_key = f"{self.tag}:{principal}"
 
         allowed = True
         remaining = self.times
@@ -91,20 +92,13 @@ class RateLimiter:
             try:
                 now = time.time()
                 redis_key = f"ratelimit:{client_key}"
-                pipe = redis.pipeline()
-                window_start = now - self.seconds
-
-                # Sliding window en sorted set de Redis
-                pipe.zremrangebyscore(redis_key, 0, window_start)
-                pipe.zadd(redis_key, {str(now): now})
-                pipe.zcard(redis_key)
-                pipe.expire(redis_key, self.seconds + 5)
-                results = await asyncio.wait_for(pipe.execute(), timeout=0.25)
-
-                current_count = results[2]
+                current_count = await asyncio.wait_for(redis.eval(
+                    _RESERVE_REQUEST, 1, redis_key, now - self.seconds, self.times,
+                    now, uuid4().hex, self.seconds + 5,
+                ), timeout=0.25)
                 used_redis = True
 
-                if current_count > self.times:
+                if current_count == -1:
                     allowed = False
                     remaining = 0
                     reset_seconds = self.seconds

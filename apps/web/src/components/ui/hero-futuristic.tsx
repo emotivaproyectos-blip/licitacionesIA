@@ -4,9 +4,8 @@ import { useAspect, useTexture } from '@react-three/drei';
 import * as THREE from 'three';
 import { Mesh } from 'three';
 import { ArrowDown, Zap, ArrowRight, ShieldCheck, RefreshCw } from 'lucide-react';
-
-const TEXTUREMAP = { src: 'https://i.postimg.cc/XYwvXN8D/img-4.png' };
-const DEPTHMAP = { src: 'https://i.postimg.cc/2SHKQh2q/raw-4.webp' };
+import heroColorMap from '../../assets/hero-color.png';
+import heroDepthMap from '../../assets/hero-depth.webp';
 
 const HERO_STYLES = `
 @keyframes word-slide-up {
@@ -105,8 +104,20 @@ const HERO_STYLES = `
 const WIDTH = 300;
 const HEIGHT = 300;
 
+class HeroCanvasErrorBoundary extends React.Component<React.PropsWithChildren> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    return this.state.hasError ? null : this.props.children;
+  }
+}
+
 function Scene3D() {
-  const [rawMap, depthMap] = useTexture([TEXTUREMAP.src, DEPTHMAP.src]);
+  const [rawMap, depthMap] = useTexture([heroColorMap, heroDepthMap]);
   const meshRef = useRef<Mesh>(null);
   const [w, h] = useAspect(WIDTH, HEIGHT);
 
@@ -316,16 +327,18 @@ export function FuturisticHero({ onEnterDashboard, onExploreClick, onRegisterCli
       </button>
 
       {/* 3D Background Canvas (Adaptive opacity for Light and Dark modes) */}
-      <div className="absolute inset-0 z-0 opacity-25 dark:opacity-45 pointer-events-none transition-opacity duration-300">
-        <Canvas camera={{ position: [0, 0, 4.5], fov: 45 }}>
-          <ambientLight intensity={0.7} />
-          <directionalLight position={[5, 5, 5]} intensity={1.2} color="#60a5fa" />
-          <pointLight position={[-5, -5, -2]} intensity={0.8} color="#3b82f6" />
-          <React.Suspense fallback={null}>
-            <Scene3D />
-            <CyberParticles count={140} />
-          </React.Suspense>
-        </Canvas>
+      <div aria-hidden="true" className="absolute inset-0 z-0 opacity-25 dark:opacity-45 pointer-events-none transition-opacity duration-300">
+        <HeroCanvasErrorBoundary>
+          <Canvas camera={{ position: [0, 0, 4.5], fov: 45 }}>
+            <ambientLight intensity={0.7} />
+            <directionalLight position={[5, 5, 5]} intensity={1.2} color="#60a5fa" />
+            <pointLight position={[-5, -5, -2]} intensity={0.8} color="#3b82f6" />
+            <React.Suspense fallback={null}>
+              <Scene3D />
+              <CyberParticles count={140} />
+            </React.Suspense>
+          </Canvas>
+        </HeroCanvasErrorBoundary>
       </div>
     </section>
   );

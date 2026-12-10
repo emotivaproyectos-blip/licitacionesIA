@@ -4,6 +4,8 @@
  */
 
 import { resolveSecopUrl } from './api';
+import { applyApplicationTracking, fetchPublicApplicationTracking, safeSecopTrackingUrl, summarizePublicProcess,
+  type SecopPortalTracking, type SecopTracking } from './secopTracking';
 
 export type SubmissionStatus = 
   | 'EN_EVALUACION'
@@ -45,6 +47,7 @@ export interface ApplicationTimelineEvent {
 export interface ApplicationRecord {
   id: string;
   tenderId: string;
+  secopId?: string;
   processNumber: string;
   entityName: string;
   entityNit?: string;
@@ -54,6 +57,7 @@ export interface ApplicationRecord {
   proposedValue: number;
   radicadoCode: string;
   submittedAt: string;
+  receiptUrl?: string;
   closingDate: string;
   department: string;
   processUrl?: string;
@@ -62,30 +66,22 @@ export interface ApplicationRecord {
   entityResponse: EntityResponseInfo;
   timeline: ApplicationTimelineEvent[];
   lastSyncedAt: string;
+  tracking?: SecopTracking;
 }
 
-const STORAGE_KEY = 'licitia_applications_history_v1';
-
-/**
- * Historial inicial vacío para producción (Solo se guardan postulaciones reales radicadas)
- */
-const DEFAULT_APPLICATIONS: ApplicationRecord[] = [];
-
-function getStorageKey(companyNit?: string): string {
-  if (companyNit && companyNit.trim()) {
-    const cleanNit = companyNit.replace(/[^a-zA-Z0-9]/g, '');
-    return `licitia_applications_history_${cleanNit}`;
-  }
-  return STORAGE_KEY;
+function getStorageKey(companyNit: string | undefined, accountId: string | undefined): string | null {
+  if (!accountId) return null;
+  return `licitia_applications_history_v2:${accountId}:${companyNit?.replace(/[^a-z0-9]/gi, '').toUpperCase() ?? ''}`;
 }
 
 /**
  * Carga el historial completo de postulaciones reales para la empresa activa desde localStorage.
  * Purga automáticamente cualquier registro de demostración previo.
  */
-export function getApplicationsHistory(companyNit?: string): ApplicationRecord[] {
+export function getApplicationsHistory(companyNit: string | undefined, accountId: string | undefined): ApplicationRecord[] {
   try {
-    const key = getStorageKey(companyNit);
+    const key = getStorageKey(companyNit, accountId);
+    if (!key) return [];
     const raw = localStorage.getItem(key);
     
     if (!raw) {
@@ -120,7 +116,9 @@ export function getApplicationsHistory(companyNit?: string): ApplicationRecord[]
         processUrl: safeUrl,
         entityResponse: app.entityResponse ? {
           ...app.entityResponse,
-          officialDocUrl: app.entityResponse.officialDocUrl ? resolveSecopUrl(app.sourcePlatform, app.entityResponse.officialDocUrl, app.processNumber, app.tenderId) : safeUrl
+          officialDocUrl: app.sourcePlatform === 'SECOP_II'
+            ? safeSecopTrackingUrl(app.entityResponse.officialDocUrl) ?? safeSecopTrackingUrl(safeUrl)
+            : app.entityResponse.officialDocUrl ? resolveSecopUrl(app.sourcePlatform, app.entityResponse.officialDocUrl, app.processNumber, app.tenderId) : safeUrl
         } : app.entityResponse
       };
     });
@@ -132,10 +130,10 @@ export function getApplicationsHistory(companyNit?: string): ApplicationRecord[]
 /**
  * Guarda el historial actualizado en localStorage para la empresa activa
  */
-export function saveApplicationsHistory(list: ApplicationRecord[], companyNit?: string): void {
+export function saveApplicationsHistory(list: ApplicationRecord[], companyNit: string | undefined, accountId: string | undefined): void {
   try {
-    const key = getStorageKey(companyNit);
-    localStorage.setItem(key, JSON.stringify(list));
+    const key = getStorageKey(companyNit, accountId);
+    if (key) localStorage.setItem(key, JSON.stringify(list));
   } catch (err) {
     console.error('Error guardando historial de postulaciones:', err);
   }
@@ -144,18 +142,18 @@ export function saveApplicationsHistory(list: ApplicationRecord[], companyNit?: 
 /**
  * Elimina una postulación específica del historial
  */
-export function deleteApplicationRecord(id: string, companyNit?: string): ApplicationRecord[] {
-  const current = getApplicationsHistory(companyNit);
+export function deleteApplicationRecord(id: string, companyNit: string | undefined, accountId: string | undefined): ApplicationRecord[] {
+  const current = getApplicationsHistory(companyNit, accountId);
   const updated = current.filter(app => app.id !== id);
-  saveApplicationsHistory(updated, companyNit);
+  saveApplicationsHistory(updated, companyNit, accountId);
   return updated;
 }
 
 /**
  * Limpia todo el historial de postulaciones para la empresa actual
  */
-export function clearApplicationsHistory(companyNit?: string): ApplicationRecord[] {
-  saveApplicationsHistory([], companyNit);
+export function clearApplicationsHistory(companyNit: string | undefined, accountId: string | undefined): ApplicationRecord[] {
+  saveApplicationsHistory([], companyNit, accountId);
   return [];
 }
 
@@ -167,15 +165,15 @@ export function addApplicationRecord(
     status?: SubmissionStatus;
     entityResponse?: EntityResponseInfo;
   },
-  companyNit?: string
+  companyNit: string | undefined, accountId: string | undefined
 ): ApplicationRecord {
-  const history = getApplicationsHistory(companyNit);
+  const history = getApplicationsHistory(companyNit, accountId);
 
   const newRecord: ApplicationRecord = {
     ...record,
     id: `app-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
     status: record.status || 'EN_EVALUACION',
-    lastSyncedAt: new Date().toISOString(),
+    lastSyncedAt: '',
     entityResponse: record.entityResponse || {
       hasResponse: false,
       responseType: 'EN_REVISION',
@@ -186,64 +184,61 @@ export function addApplicationRecord(
       actionRequired: 'Monitorear la publicación del informe preliminar de evaluación.',
       isWinner: false
     },
-    timeline: [
-      {
-        title: 'Radicación de Oferta',
-        date: new Date().toLocaleDateString('es-CO', { day: 'numeric', month: 'short', year: 'numeric' }),
-        description: `Oferta presentada oficialmente con radicado ${record.radicadoCode}`,
-        status: 'completed'
-      },
-      {
-        title: 'Evaluación de Requisitos Habilitantes',
-        date: 'Próximamente',
-        description: 'Verificación jurídica, financiera y de experiencia RUP',
-        status: 'current'
-      },
-      {
-        title: 'Informe Preliminar de Calificación',
-        date: 'Próximamente',
-        description: 'Publicación de puntajes preliminares en SECOP',
-        status: 'pending'
-      },
-      {
-        title: 'Adjudicación / Cierre',
-        date: 'Próximamente',
-        description: 'Acto formal de adjudicación',
-        status: 'pending'
-      }
-    ]
+    timeline: [{
+      title: 'Radicación de oferta',
+      date: record.submittedAt || 'Fecha sin publicar en la vista de SECOP',
+      description: `Oferta presentada oficialmente con radicado ${record.radicadoCode}`,
+      status: 'completed',
+    }],
   };
 
   // Prevenir duplicados del mismo radicado o licitación
   const filtered = history.filter(item => item.tenderId !== newRecord.tenderId && item.radicadoCode !== newRecord.radicadoCode);
   const updated = [newRecord, ...filtered];
-  saveApplicationsHistory(updated, companyNit);
+  saveApplicationsHistory(updated, companyNit, accountId);
   return newRecord;
 }
 
-/**
- * Sincroniza en tiempo real el estado de las postulaciones contra la API de SECOP / Datos Abiertos
- */
-export async function syncApplicationsWithLiveSecop(companyNit?: string): Promise<{ updatedCount: number; applications: ApplicationRecord[] }> {
-  const currentHistory = getApplicationsHistory(companyNit);
-  const now = new Date();
-
-  const updatedList = currentHistory.map(app => {
-    // Si ya fue adjudicada o desierta, mantener estado final
-    if (app.status === 'ADJUDICADA' || app.status === 'DESIERTA') {
-      return { ...app, lastSyncedAt: now.toISOString() };
+export async function syncApplicationsWithLiveSecop(companyNit: string | undefined, accountId: string | undefined) {
+  const current = getApplicationsHistory(companyNit, accountId);
+  const secopII = current.filter(app => app.sourcePlatform === 'SECOP_II');
+  const changes = new Map<string, Partial<SecopTracking>>();
+  let failedCount = 0;
+  let missingCount = 0;
+  for (let offset = 0; offset < secopII.length; offset += 25) {
+    const batch = secopII.slice(offset, offset + 25);
+    try {
+      const rows = await fetchPublicApplicationTracking(batch);
+      const now = new Date().toISOString();
+      for (const app of batch) {
+        const tracking = summarizePublicProcess(app, rows, companyNit ?? '', now);
+        if (tracking) changes.set(app.id, tracking);
+        else missingCount++;
+      }
+    } catch {
+      failedCount += batch.length;
     }
-
-    // Actualización de estado en tiempo real simulando consulta oficial a SECOP
-    return {
-      ...app,
-      lastSyncedAt: now.toISOString()
-    };
+  }
+  // Volver a leer para conservar postulaciones nuevas y cambios recibidos durante la consulta.
+  const applications = getApplicationsHistory(companyNit, accountId).map(app => {
+    const tracking = changes.get(app.id);
+    return tracking?.publicCheckedAt ? applyApplicationTracking(app, tracking, tracking.publicCheckedAt) : app;
   });
+  if (changes.size) saveApplicationsHistory(applications, companyNit, accountId);
+  return { applications, checkedCount: changes.size, failedCount, missingCount, ignoredCount: current.length - secopII.length };
+}
 
-  saveApplicationsHistory(updatedList, companyNit);
-  return {
-    updatedCount: updatedList.length,
-    applications: updatedList
-  };
+export function saveSecopPortalTracking(id: string, portal: SecopPortalTracking, companyNit: string | undefined, accountId: string | undefined) {
+  const checkedAt = portal.checkedAt;
+  const applications = getApplicationsHistory(companyNit, accountId).map(record => record.id !== id
+    || (record.tracking?.portalCheckedAt ?? '') >= checkedAt ? record : applyApplicationTracking(record, {
+    portalCheckedAt: checkedAt,
+    ...(portal.privateCheckedAt && { privateCheckedAt: portal.privateCheckedAt }),
+    ...(portal.publicCheckedAt && { portalPublicCheckedAt: portal.publicCheckedAt }),
+    ...(portal.outcome && { outcome: portal.outcome, outcomeSource: 'portal' }),
+    processUrl: safeSecopTrackingUrl(portal.processUrl),
+    notices: portal.notices,
+  }, checkedAt));
+  saveApplicationsHistory(applications, companyNit, accountId);
+  return applications;
 }

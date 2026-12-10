@@ -3,11 +3,12 @@ FastAPI Server - Plataforma SaaS Emotiva LicitIA SECOP I & II
 API REST principal con arquitectura limpia, OpenAPI docs, ingesta en vivo de SECOP I y II.
 """
 
-from fastapi import FastAPI, HTTPException, Depends, Query, BackgroundTasks, UploadFile, File, Response, Request
+from fastapi import FastAPI, HTTPException, Depends, Query, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any, Literal
+from uuid import UUID
 import os
 import time
 from dotenv import load_dotenv
@@ -15,6 +16,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from app.core.ai_provider import AIModelFactory
+from app.core.access import account_plan, require_account, require_operator, require_paid_account
 from app.core.cache import cache_manager, cached
 from app.core.rate_limiter import RateLimiter
 from app.core.circuit_breaker import secop_circuit_breaker
@@ -22,9 +24,11 @@ from app.modules.matching.engine import CompatibilityEngine, EvaluationResult
 from app.modules.secop.soda_client import SECOPDatosAbiertosClient, SECOPTenderDTO
 from app.modules.agents.workflows import ChatAgentNode, DossierAuditAgentNode
 from app.modules.documents.rup_extractor import RUPExtractorService, ExtractedRupData
+from app.modules.documents.upload_limits import (
+    LimitedRequestBody, MAX_EXTRACTED_TEXT, UPLOAD_BODY_LIMIT, process_document_upload,
+)
 from app.modules.documents.proponent_profile import (
     create_proponent_docx_template,
-    ProponentProfileExtractorService,
     ProponentAuthorizationService,
     ProponentProfileExtractionResult,
     ConfirmProfileRequest
@@ -43,6 +47,17 @@ app.include_router(payments_router)
 
 # 1. Compresión de red GZip (reduce entre 70% y 85% el payload JSON)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(LimitedRequestBody, limits={
+    "/api/v1/chat/tender-query": 64 * 1024,
+    "/api/v1/tenders/evaluate": 8 * 1024,
+    "/api/v1/secop/audit-documents": 64 * 1024,
+    "/api/v1/rup/extract": 1024 * 1024,
+    "/api/v1/rup/upload-extract": UPLOAD_BODY_LIMIT,
+    "/api/v1/proponent-profile/upload-extract": UPLOAD_BODY_LIMIT,
+})
+
+analysis_quota = RateLimiter(times=15, seconds=60, tag="account_analysis")
+document_quota = RateLimiter(times=8, seconds=60, tag="account_document")
 
 # 2. Configuración CORS
 app.add_middleware(
@@ -104,7 +119,7 @@ class EvaluateTenderRequest(BaseModel):
     model_name: Optional[str] = "gemini-1.5-pro"
 
 class TenderQueryRequest(BaseModel):
-    query: str
+    query: str = Field(max_length=4000)
     tender_id: Optional[str] = None
     tender_data: Optional[Dict[str, Any]] = None
     company_profile: Optional[Dict[str, Any]] = None
@@ -141,10 +156,11 @@ async def get_cache_health():
     """Retorna telemetría en tiempo real del motor de caché híbrido L1 (Memoria) y L2 (Redis)."""
     return await cache_manager.get_stats()
 
-@app.post("/api/v1/cache/clear", tags=["Health & Performance"])
-async def clear_system_cache(prefix: Optional[str] = Query(None, description="Prefijo a limpiar o vacío para todo")):
+@app.post("/api/v1/cache/clear", tags=["Health & Performance"], dependencies=[Depends(require_operator)])
+async def clear_system_cache(prefix: Literal["tenders_list", "secop_live"] | None = None):
     """Invalida llaves de caché manual o selectivamente."""
-    cleared = await cache_manager.clear_prefix(prefix or "")
+    namespaces = (prefix,) if prefix else ("tenders_list", "secop_live")
+    cleared = sum([await cache_manager.clear_prefix(namespace + ":") for namespace in namespaces])
     return {"status": "ok", "cleared_keys": cleared}
 
 @app.get("/api/v1/health/circuit-breaker", tags=["Health & Performance"])
@@ -152,7 +168,7 @@ async def get_circuit_breaker_health():
     """Retorna telemetría en vivo del Circuit Breaker de SECOP (Estado, fallos, tiempo de recuperación)."""
     return secop_circuit_breaker.get_telemetry()
 
-@app.post("/api/v1/health/circuit-breaker/reset", tags=["Health & Performance"])
+@app.post("/api/v1/health/circuit-breaker/reset", tags=["Health & Performance"], dependencies=[Depends(require_operator)])
 async def reset_circuit_breaker():
     """Reinicia manualmente el Circuit Breaker a estado normal (CLOSED)."""
     secop_circuit_breaker.reset()
@@ -180,17 +196,16 @@ async def get_live_secop_tenders(
         platform=platform
     )
 
-@app.post("/api/v1/secop/sync", tags=["SECOP Ingesta en Vivo"])
+@app.post("/api/v1/secop/sync", tags=["SECOP Ingesta en Vivo"], dependencies=[Depends(require_operator)])
 async def trigger_secop_sync(
-    limit: int = Query(50, description="Límite de licitaciones a sincronizar"),
-    background_tasks: BackgroundTasks = None
+    limit: int = Query(50, ge=1, le=100, description="Límite de licitaciones a sincronizar"),
 ):
     """
     Sincroniza en tiempo real las últimas licitaciones públicas de SECOP I y II y las persiste en PostgreSQL.
     Invalida automáticamente la caché para que el feed muestre los nuevos datos.
     """
-    await cache_manager.clear_prefix("tenders")
-    await cache_manager.clear_prefix("secop_live")
+    await cache_manager.clear_prefix("tenders_list:")
+    await cache_manager.clear_prefix("secop_live:")
     return await SECOPDatosAbiertosClient.sync_and_store_tenders(limit=limit)
 
 @app.get("/api/v1/secop/tracking/{process_number}", tags=["SECOP Ingesta en Vivo"])
@@ -286,7 +301,7 @@ async def list_tenders(
     tags=["Matching & Agents"],
     dependencies=[Depends(RateLimiter(times=30, seconds=60, tag="evaluate"))]
 )
-async def evaluate_compatibility(payload: EvaluateTenderRequest):
+async def evaluate_compatibility(payload: EvaluateTenderRequest, response: Response, account: UUID = Depends(require_account)):
     """
     Ejecuta el Agente de Matching y la Red de Agentes de LangGraph para evaluar
     compatibilidad financiera, legal y de experiencia RUP.
@@ -315,11 +330,15 @@ async def evaluate_compatibility(payload: EvaluateTenderRequest):
         tender_requirements=tender_requirements
     )
 
-    ai_provider = AIModelFactory.get_provider(
-        provider_name=payload.model_provider or "google",
-        model_name=payload.model_name or "gemini-1.5-pro"
-    )
-    if (payload.model_provider or "google").lower() in ["google", "gemini"]:
+    await analysis_quota.enforce(f"account:{account}", response)
+    try:
+        plan = await account_plan(account)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        plan = "free"
+    if plan != "free":
+        ai_provider = AIModelFactory.get_provider()
         ai_response = await ai_provider.generate(
             prompt=(
                 "Redacta un resumen breve, claro y prudente para una empresa colombiana "
@@ -342,20 +361,21 @@ async def evaluate_compatibility(payload: EvaluateTenderRequest):
     tags=["Legal Assistant & Chat"],
     dependencies=[Depends(RateLimiter(times=30, seconds=60, tag="chat"))]
 )
-async def query_tender_assistant(payload: TenderQueryRequest):
+async def query_tender_assistant(payload: TenderQueryRequest, response: Response, account: UUID = Depends(require_paid_account)):
     """
     Ejecuta el Agente Experto de Consulta de Pliegos y Normativa de Contratación Pública en Colombia.
     Procesa preguntas sobre requisitos habilitantes, consorcios, garantías, plazos y normativa (Ley 80/1150/CCE).
     """
     if not payload.query or not payload.query.strip():
         raise HTTPException(status_code=400, detail="La consulta no puede estar vacía.")
+    await analysis_quota.enforce(f"account:{account}", response)
 
     result = await ChatAgentNode.run(
         query=payload.query.strip(),
         tender_data=payload.tender_data,
         company_profile=payload.company_profile,
-        provider=payload.provider or "google",
-        model=payload.model or "gemini-1.5-pro"
+        provider="google",
+        model=os.getenv("GEMINI_MODEL") or None,
     )
 
     return TenderQueryResponse(
@@ -371,27 +391,24 @@ async def query_tender_assistant(payload: TenderQueryRequest):
     tags=["Dossier & Audit Agent"],
     dependencies=[Depends(RateLimiter(times=30, seconds=60, tag="audit"))]
 )
-async def audit_tender_documents(payload: Dict[str, Any]):
+async def audit_tender_documents(payload: Dict[str, Any], response: Response, account: UUID = Depends(require_account)):
     """
     Ejecuta el Agente Auditor de Pliegos SECOP.
     Examina los requisitos del proceso, determina con precisión qué documentos puede generar el sistema
     y qué archivos obligatorios debe adjuntar el contratista según el pliego de condiciones.
     """
+    await analysis_quota.enforce(f"account:{account}", response)
     tender_data = payload.get("tender_data") or payload
     company_profile = payload.get("company_profile")
-    provider = payload.get("provider", "google")
-    model = payload.get("model", "gemini-1.5-pro")
 
     return await DossierAuditAgentNode.audit_tender(
         tender_data=tender_data,
         company_profile=company_profile,
-        provider=provider,
-        model=model
     )
 
 class ExtractRupRequest(BaseModel):
-    text: str
-    filename: Optional[str] = "Certificado_RUP.pdf"
+    text: str = Field(max_length=MAX_EXTRACTED_TEXT)
+    filename: Optional[str] = Field(default="Certificado_RUP.pdf", max_length=255)
 
 @app.post(
     "/api/v1/rup/extract", 
@@ -399,13 +416,14 @@ class ExtractRupRequest(BaseModel):
     tags=["RUP Extractor"],
     dependencies=[Depends(RateLimiter(times=20, seconds=60, tag="rup_text"))]
 )
-async def extract_rup_from_text(payload: ExtractRupRequest):
+async def extract_rup_from_text(payload: ExtractRupRequest, response: Response, account: UUID = Depends(require_account)):
     """
     Extrae datos 100% reales y auditados de un Certificado RUP colombiano a partir de texto extraído.
     Utiliza Gemini AI y reglas de Cámara de Comercio (Decreto 1082 de 2015).
     """
     if not payload.text or len(payload.text.strip()) < 10:
         raise HTTPException(status_code=400, detail="El texto del documento RUP es insuficiente.")
+    await document_quota.enforce(f"account:{account}", response)
     return await RUPExtractorService.extract_rup_data_with_ai(payload.text, payload.filename)
 
 @app.post(
@@ -414,18 +432,14 @@ async def extract_rup_from_text(payload: ExtractRupRequest):
     tags=["RUP Extractor"],
     dependencies=[Depends(RateLimiter(times=15, seconds=60, tag="rup_file"))]
 )
-async def extract_rup_from_file(file: UploadFile = File(...)):
+async def extract_rup_from_file(request: Request, response: Response, account: UUID = Depends(require_account)):
     """
     Recibe directamente el archivo PDF del Certificado RUP, extrae su texto nativo con PyMuPDF
     y analiza sus cifras financieras, índices, SMMLV de contratos y códigos UNSPSC con IA.
     """
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Solo se admiten archivos en formato PDF.")
-    
-    file_bytes = await file.read()
-    extracted_text = RUPExtractorService.extract_text_from_pdf_bytes(file_bytes)
-    
-    return await RUPExtractorService.extract_rup_data_with_ai(extracted_text, file.filename)
+    await document_quota.enforce(f"account:{account}", response)
+    text, filename = await process_document_upload(request, "rup")
+    return await RUPExtractorService.extract_rup_data_with_ai(text.decode("utf-8"), filename)
 
 # -----------------------------------------------------------------------------
 # Endpoints de Ficha de Proponente para Mínima Cuantía y Ruta sin RUP
@@ -464,25 +478,20 @@ async def download_proponent_template(
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
-@app.post("/api/v1/proponent-profile/upload-extract", response_model=ProponentProfileExtractionResult, tags=["Perfil Proponente sin RUP"])
-async def upload_extract_proponent_profile(file: UploadFile = File(...)):
+@app.post("/api/v1/proponent-profile/upload-extract", response_model=ProponentProfileExtractionResult, tags=["Perfil Proponente sin RUP"],
+          dependencies=[Depends(RateLimiter(times=15, seconds=60, tag="profile_file"))])
+async def upload_extract_proponent_profile(request: Request, response: Response, account: UUID = Depends(require_account)):
     """
     Recibe el archivo diligenciado de la 'Ficha del proponente' (.docx o .pdf con texto),
     extrae sus campos estructurados (Sección A, B y C) y valida su legibilidad y completitud.
     No envía el archivo al analizador de RUP.
     """
-    fn_lower = file.filename.lower()
-    if not (fn_lower.endswith(".docx") or fn_lower.endswith(".pdf")):
-        raise HTTPException(
-            status_code=400,
-            detail="Formato de archivo no válido. Solo se admiten archivos .docx editables o .pdf con texto seleccionable."
-        )
-
-    file_bytes = await file.read()
-    if len(file_bytes) > 15 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="El tamaño del archivo supera el límite de 15 MB.")
-
-    return await ProponentProfileExtractorService.process_proponent_file(file_bytes, file.filename)
+    await document_quota.enforce(f"account:{account}", response)
+    result, filename = await process_document_upload(request, "profile")
+    profile = ProponentProfileExtractionResult.model_validate_json(result)
+    if profile.provenance:
+        profile.provenance["filename"] = filename
+    return profile
 
 @app.post("/api/v1/proponent-profile/confirm", tags=["Perfil Proponente sin RUP"])
 async def confirm_proponent_profile(payload: ConfirmProfileRequest):

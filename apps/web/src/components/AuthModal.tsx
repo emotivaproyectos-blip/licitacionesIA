@@ -20,12 +20,13 @@ import {
   sendMagicLink, 
   signInWithGoogle 
 } from '../services/supabase';
+import type { User } from '@supabase/supabase-js';
 import emotivaLogo from '../assets/logo.webp';
 
 interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: (user: any, isNewUser?: boolean) => void;
+  onSuccess: (user: User, isNewUser?: boolean) => void;
   onOpenTerms?: () => void;
   onOpenPrivacy?: () => void;
   initialTab?: 'login' | 'signup' | 'magic';
@@ -104,22 +105,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
     try {
       if (tab === 'login') {
-        const res = await signInWithEmail(email, password);
-        const meta = res.user?.user_metadata || {};
-        onSuccess({
-          email: res.user?.email || email,
-          companyName: meta.company_name,
-          nit: meta.nit,
-          user: res.user
-        }, false);
+        const { session } = await signInWithEmail(email, password);
+        if (!session) throw new Error('La cuenta aún no tiene una sesión activa.');
+        onSuccess(session.user, false);
       } else if (tab === 'signup') {
-        const res = await signUpWithEmail(email, password, companyName, nit);
-        onSuccess({
-          email: res.user?.email || email,
-          companyName: companyName,
-          nit: nit,
-          user: res.user
-        }, true);
+        const { session } = await signUpWithEmail(email, password, companyName, nit);
+        if (session) onSuccess(session.user, true);
+        else setMagicSent(true);
       } else if (tab === 'magic') {
         await sendMagicLink(email);
         setMagicSent(true);

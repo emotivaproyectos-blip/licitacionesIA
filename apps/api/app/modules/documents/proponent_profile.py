@@ -517,7 +517,9 @@ class ProponentProfileExtractorService:
     async def process_proponent_file(
         cls,
         file_bytes: bytes,
-        filename: str
+        filename: str,
+        *,
+        extracted_pdf_text: Optional[str] = None,
     ) -> ProponentProfileExtractionResult:
         """Punto de entrada principal para procesar una Ficha en DOCX o PDF."""
         if not file_bytes or len(file_bytes) < 30:
@@ -532,7 +534,7 @@ class ProponentProfileExtractorService:
             kv = cls.extract_from_docx_bytes(file_bytes)
             return cls.parse_profile_data(kv, raw_text="", filename=filename)
         elif fn_lower.endswith(".pdf"):
-            text = cls.extract_text_from_pdf_bytes(file_bytes)
+            text = extracted_pdf_text if extracted_pdf_text is not None else cls.extract_text_from_pdf_bytes(file_bytes)
             if len(text.strip()) < 30:
                 return ProponentProfileExtractionResult(
                     success=False,

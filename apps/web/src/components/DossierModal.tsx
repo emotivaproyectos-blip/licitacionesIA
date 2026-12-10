@@ -40,7 +40,6 @@ import {
   TenderData, 
   RequiredDossierDoc,
   AttachedFileInfo,
-  SignedLetterInfo,
   formatCOP,
   generateLetterOfOffer, 
   generateFinancialMatrix, 
@@ -53,53 +52,69 @@ import {
   parseSecopDocumentTable,
   generateDossierZip, 
   triggerFileDownload,
-  dataUrlToBlob 
+  dataUrlToBlob,
+  findSignedOfferLetter,
+  isCurrentOfferAttachment,
+  isOfferLetter,
+  needsConfirmedOfferPrice,
+  applyDossierRupExemption,
 } from '../services/dossierGenerator';
+import { OfferPriceEditor, type OfferPriceProps } from './OfferPriceEditor';
+import { isValidOfferPrice } from '../services/offerPricing';
 import { auditTenderDocumentsApi } from '../services/api';
-import { loadCompanyVault, matchVaultDocsToRequirements } from '../services/companyVaultService';
+import { isUsableVaultAttachment, isVaultAttachment, loadCompanyVault, type VaultDocument } from '../services/companyVaultService';
+import { linkVaultRequirements } from '../services/dossierVaultAttachments';
 
-interface DossierModalProps {
+interface DossierModalProps extends OfferPriceProps {
   isOpen: boolean;
+  accountId?: string;
   onClose: () => void;
   company: CompanyData;
   tender: TenderData;
-  signedLetter?: File | null;
-  onSignedLetterChange?: (file: File | null) => void;
   dossierDocs?: RequiredDossierDoc[];
   onDocListChange?: (docs: RequiredDossierDoc[]) => void;
-  userAttachments?: Record<string, AttachedFileInfo>;
-  onAttachmentsChange?: (attachments: Record<string, AttachedFileInfo>) => void;
+  userAttachments: Record<string, AttachedFileInfo>;
+  vaultDocs: VaultDocument[];
+  onAttachmentsChange: (update: (previous: Record<string, AttachedFileInfo>) => Record<string, AttachedFileInfo>) => void;
+  offerPriceLocked?: boolean;
   onOpenVault?: () => void;
   onStartSubmission?: () => void;
 }
 
 export const DossierModal: React.FC<DossierModalProps> = ({
   isOpen,
+  accountId,
   onClose,
   company,
   tender,
-  signedLetter,
-  onSignedLetterChange,
+  offerPrice,
+  onConfirmOfferPrice,
+  offerPriceLocked,
   dossierDocs,
   onDocListChange,
-  userAttachments: initialUserAttachments = {},
+  userAttachments: storedAttachments,
+  vaultDocs,
   onAttachmentsChange,
   onOpenVault,
   onStartSubmission
 }) => {
   // Lista de documentos requeridos (dinámica y auditada por el Agente IA según el pliego)
   const [docList, setDocList] = useState<RequiredDossierDoc[]>(() => {
-    return dossierDocs && dossierDocs.length > 0 ? dossierDocs : getTenderRequiredDocuments(tender, company);
+    return dossierDocs?.length ? applyDossierRupExemption(tender, dossierDocs) : getTenderRequiredDocuments(tender, company);
   });
   const [activeDocId, setActiveDocId] = useState<string>('');
   
-  // Mapa de archivos adjuntados por el usuario para cada documento requerido
-  const [userAttachments, setUserAttachments] = useState<Record<string, AttachedFileInfo>>(initialUserAttachments);
+  const confirmedPrice = isValidOfferPrice(offerPrice, tender.budget_cop) ? offerPrice : null;
+  const usableAttachments = Object.entries(storedAttachments).filter(([, file]) => isUsableVaultAttachment(file, vaultDocs));
+  const hasUnavailableVaultAttachments = Object.keys(storedAttachments).length > usableAttachments.length;
+  const userAttachments = Object.fromEntries(usableAttachments.filter(([id, file]) =>
+    isCurrentOfferAttachment(id, file, docList, confirmedPrice)));
+  const hasStaleAttachments = usableAttachments.length > Object.keys(userAttachments).length;
   
   // Estados de IA y auditoría
   const [isAuditing, setIsAuditing] = useState(false);
   const [auditSummary, setAuditSummary] = useState<string>('');
-  const [vaultAutoAttachedCount, setVaultAutoAttachedCount] = useState<number>(0);
+  const vaultAutoAttachedCount = Object.values(userAttachments).filter(isVaultAttachment).length;
   const [filterTab, setFilterTab] = useState<'all' | 'agent' | 'user' | 'reference'>('all');
   const [isZipping, setIsZipping] = useState(false);
 
@@ -112,59 +127,22 @@ export const DossierModal: React.FC<DossierModalProps> = ({
   // Inicializar o sincronizar cuando se abre el modal o cambia la licitación
   useEffect(() => {
     if (isOpen) {
-      const defaultDocs = getTenderRequiredDocuments(tender, company);
+      const defaultDocs = dossierDocs?.length ? applyDossierRupExemption(tender, dossierDocs) : getTenderRequiredDocuments(tender, company);
       setDocList(defaultDocs);
       if (defaultDocs.length > 0) {
         setActiveDocId(defaultDocs[0].id);
       }
       
-      // AUTOVINCULACIÓN INTELIGENTE CON LA BÓVEDA EMPRESARIAL
-      const vaultDocs = loadCompanyVault(company.nit, company.name);
-      const newAttachments = { ...initialUserAttachments };
-      let autoAttached = 0;
-
-      defaultDocs.forEach(reqDoc => {
-        if (reqDoc.source === 'user_attached' && !newAttachments[reqDoc.id]) {
-          const matchResult = matchVaultDocsToRequirements([reqDoc.title, reqDoc.filename, reqDoc.id], vaultDocs);
-          const matchedKey = Object.keys(matchResult.matched)[0];
-          if (matchedKey && matchResult.matched[matchedKey]) {
-            const vDoc = matchResult.matched[matchedKey];
-            const realBlob = vDoc.fileDataUrl ? dataUrlToBlob(vDoc.fileDataUrl) : undefined;
-            newAttachments[reqDoc.id] = {
-              name: vDoc.filename,
-              size: vDoc.sizeBytes,
-              file: realBlob || undefined,
-              fileDataUrl: vDoc.fileDataUrl,
-              uploadedAt: '⚡ Vinculado desde Bóveda'
-            };
-            autoAttached++;
-          }
-        }
-      });
-
-      // Si hay una carta firmada previa, mapearla
-      if (signedLetter) {
-        const letterData = {
-          file: signedLetter,
-          name: signedLetter.name,
-          size: signedLetter.size,
-          uploadedAt: new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' })
-        };
-        newAttachments['formatos_firmados'] = letterData;
-        newAttachments['signed_letter'] = letterData;
-        newAttachments['letter'] = letterData;
-        newAttachments['carta_oferta'] = letterData;
-        newAttachments['formatos_docx'] = letterData;
-        newAttachments['carta_firmada'] = letterData;
-      }
-
-      setUserAttachments(newAttachments);
-      setVaultAutoAttachedCount(autoAttached);
-
       // Ejecutar auditoría del agente con la API o pliego
       handleAuditTender(false);
     }
   }, [isOpen, tender.id, tender.process_number, tender.process_url]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const currentVault = loadCompanyVault(company.nit, accountId);
+    onAttachmentsChange(previous => linkVaultRequirements(docList, currentVault, previous));
+  }, [isOpen, docList, vaultDocs, company.nit, accountId, onAttachmentsChange]);
 
   useEffect(() => {
     if (onDocListChange && docList.length > 0) {
@@ -172,24 +150,16 @@ export const DossierModal: React.FC<DossierModalProps> = ({
     }
   }, [docList]);
 
-  useEffect(() => {
-    if (onAttachmentsChange) {
-      onAttachmentsChange(userAttachments);
-    }
-  }, [userAttachments]);
-
   // Función para auditar el pliego con el Agente IA
   const handleAuditTender = async (isManual = true) => {
     setIsAuditing(true);
     try {
       const auditResult = await auditTenderDocumentsApi(tender, company);
-      let activeDocs = docList;
-
       if (auditResult && auditResult.documents && auditResult.documents.length > 0) {
-        setDocList(auditResult.documents);
-        setActiveDocId(auditResult.documents[0].id);
+        const applicable = applyDossierRupExemption(tender, auditResult.documents);
+        setDocList(applicable);
+        setActiveDocId(applicable[0]?.id || '');
         setAuditSummary(auditResult.audit_summary || `Pliego auditado: ${auditResult.total_documents} documentos exigidos según la convocatoria.`);
-        activeDocs = auditResult.documents;
       } else {
         const localDocs = getTenderRequiredDocuments(tender, company);
         setDocList(localDocs);
@@ -198,35 +168,7 @@ export const DossierModal: React.FC<DossierModalProps> = ({
         const userCount = localDocs.filter(d => d.source === 'user_attached').length;
         const refCount = localDocs.filter(d => d.source === 'pliego_reference').length;
         setAuditSummary(`Pliego auditado para ${tender.process_number}: ${localDocs.length} documentos (${agentCount} a estructurar + ${userCount} a anexar por el proponente` + (refCount > 0 ? ` + ${refCount} de pliego oficial` : '') + `).`);
-        activeDocs = localDocs;
       }
-
-      // Sincronizar autovinculación de Bóveda con los documentos auditados
-      const vaultDocs = loadCompanyVault(company.nit, company.name);
-      setUserAttachments(prev => {
-        const next = { ...prev };
-        let count = 0;
-        activeDocs.forEach(reqDoc => {
-          if (reqDoc.source === 'user_attached' && !next[reqDoc.id]) {
-            const matchResult = matchVaultDocsToRequirements([reqDoc.title, reqDoc.filename, reqDoc.id], vaultDocs);
-            const matchedKey = Object.keys(matchResult.matched)[0];
-            if (matchedKey && matchResult.matched[matchedKey]) {
-              const vDoc = matchResult.matched[matchedKey];
-              const realBlob = vDoc.fileDataUrl ? dataUrlToBlob(vDoc.fileDataUrl) : undefined;
-              next[reqDoc.id] = {
-                name: vDoc.filename,
-                size: vDoc.sizeBytes,
-                file: realBlob || undefined,
-                fileDataUrl: vDoc.fileDataUrl,
-                uploadedAt: '⚡ Vinculado desde Bóveda'
-              };
-              count++;
-            }
-          }
-        });
-        if (count > 0) setVaultAutoAttachedCount(c => c + count);
-        return next;
-      });
     } catch (err) {
       console.warn('Error en auditoría IA:', err);
     } finally {
@@ -248,19 +190,24 @@ export const DossierModal: React.FC<DossierModalProps> = ({
     legal_basis: 'Decreto 1082 de 2015',
     description: 'Carta formal con identificación del proponente y valor de la oferta.'
   };
+  const signedEntry = findSignedOfferLetter(userAttachments, docList);
+  const attachmentId = userAttachments[currentDoc.id] || !isOfferLetter(currentDoc.id, currentDoc)
+    ? currentDoc.id : signedEntry?.[0] || currentDoc.id;
+  const currentAttachment = userAttachments[attachmentId];
+  const requiresPrice = needsConfirmedOfferPrice(currentDoc.id, currentDoc);
+  const documentActionsEnabled = !requiresPrice || confirmedPrice !== null;
 
   // Generación de HTML para documentos autogenerados
   const getDocHtml = (doc: RequiredDossierDoc): string => {
+    if (isOfferLetter(doc.id, doc)) {
+      return confirmedPrice === null ? '' : generateLetterOfOffer(company, tender, confirmedPrice);
+    }
     switch (doc.template_type || doc.id) {
-      case 'letter':
-      case 'formatos_docx':
-      case 'carta_oferta':
-        return generateLetterOfOffer(company, tender);
       case 'matrix':
         return generateFinancialMatrix(company, tender);
       case 'economy':
       case 'propuesta_economica':
-        return generateEconomicProposal(company, tender);
+        return confirmedPrice === null ? '' : generateEconomicProposal(company, tender, confirmedPrice);
       case 'integrity':
         return generateIntegrityCert(company, tender);
       case 'mipyme':
@@ -276,56 +223,31 @@ export const DossierModal: React.FC<DossierModalProps> = ({
 
   // Manejador de carga de archivos adjuntos del usuario
   const handleFileUpload = (docId: string, e: React.ChangeEvent<HTMLInputElement>) => {
+    const doc = docList.find(item => item.id === docId);
+    const priced = needsConfirmedOfferPrice(docId, doc);
+    if (priced && confirmedPrice === null) return;
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
       const attachInfo: AttachedFileInfo = {
         file,
         name: file.name,
         size: file.size,
-        uploadedAt: new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' })
+        uploadedAt: new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }),
+        ...(priced && confirmedPrice !== null ? { offerPrice: confirmedPrice } : {}),
       };
 
-      setUserAttachments(prev => ({
-        ...prev,
-        [docId]: attachInfo
-      }));
-
-      // Si es la carta de presentación o formatos firmados, propagar
-      if (
-        docId === 'signed_letter' || 
-        docId === 'formatos_firmados' || 
-        docId === 'letter' || 
-        docId === 'carta_oferta' || 
-        docId === 'formatos_docx' || 
-        docId === 'carta_firmada'
-      ) {
-        if (onSignedLetterChange) {
-          onSignedLetterChange(file);
-        }
-      }
+      onAttachmentsChange(prev => ({ ...prev, [docId]: attachInfo }));
     }
   };
 
   // Eliminar archivo adjuntado
   const handleRemoveAttachment = (docId: string) => {
-    setUserAttachments(prev => {
+    onAttachmentsChange(prev => {
       const next = { ...prev };
       delete next[docId];
       return next;
     });
 
-    if (
-      docId === 'signed_letter' || 
-      docId === 'formatos_firmados' || 
-      docId === 'letter' || 
-      docId === 'carta_oferta' || 
-      docId === 'formatos_docx' || 
-      docId === 'carta_firmada'
-    ) {
-      if (onSignedLetterChange) {
-        onSignedLetterChange(null);
-      }
-    }
   };
 
   // Agregar documento personalizado
@@ -373,14 +295,15 @@ export const DossierModal: React.FC<DossierModalProps> = ({
 
   // Descargar ZIP completo organizado en carpetas
   const handleDownloadZip = async () => {
+    if (confirmedPrice === null) return;
     setIsZipping(true);
     try {
-      const signedInfo = userAttachments['formatos_firmados'] || userAttachments['signed_letter'] || (signedLetter ? { file: signedLetter, name: signedLetter.name } : null);
-      
       const blob = await generateDossierZip(company, tender, {
-        signedLetter: signedInfo,
+        offerPrice: confirmedPrice,
+        signedLetter: signedEntry?.[1],
         attachedFiles: userAttachments,
-        customDocs: docList
+        customDocs: docList,
+        accountId,
       });
 
       const zipName = `Expediente_${tender.process_number.replace(/[^a-zA-Z0-9_-]/g, '_')}_${company.name.replace(/[^a-zA-Z0-9]/g, '_')}.zip`;
@@ -395,7 +318,8 @@ export const DossierModal: React.FC<DossierModalProps> = ({
 
   // Descargar el documento actual
   const handleDownloadCurrentDoc = () => {
-    const isAttached = userAttachments[currentDoc.id];
+    if (!documentActionsEnabled) return;
+    const isAttached = currentAttachment;
     if (isAttached) {
       if (isAttached.file) {
         triggerFileDownload(isAttached.file as Blob, isAttached.name);
@@ -420,9 +344,10 @@ export const DossierModal: React.FC<DossierModalProps> = ({
 
   // Imprimir documento
   const handlePrintCurrentDoc = () => {
-    if (currentDoc.source === 'agent_generated') {
+    if (documentActionsEnabled && currentDoc.source === 'agent_generated') {
       const printWindow = window.open('', '_blank');
       if (printWindow) {
+        printWindow.opener = null;
         printWindow.document.write(getDocHtml(currentDoc));
         printWindow.document.close();
         printWindow.focus();
@@ -488,9 +413,9 @@ export const DossierModal: React.FC<DossierModalProps> = ({
               <button
                 onClick={onOpenVault}
                 title="Ver o gestionar los documentos permanentes en tu Bóveda Empresarial"
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 font-semibold text-xs border border-indigo-200 dark:border-indigo-800 transition-colors"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#EDF4FF] dark:bg-blue-950/60 text-[#0B5FFF] dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 font-semibold text-xs border border-blue-200 dark:border-blue-800 transition-colors"
               >
-                <Folder className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                <Folder className="w-3.5 h-3.5 text-[#0B5FFF] dark:text-blue-400" />
                 <span>Bóveda Empresarial</span>
               </button>
             )}
@@ -511,18 +436,18 @@ export const DossierModal: React.FC<DossierModalProps> = ({
               <button
                 onClick={onStartSubmission}
                 className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs transition-all hover:scale-105"
-                title="Verifica los requisitos del pliego y abre el asistente de radicación oficial"
+                title="Verifica los requisitos del pliego y abre el asistente de preparación"
               >
                 <SendHorizontal className="w-4 h-4" />
-                <span>Radicar Oferta</span>
+                <span>Preparar oferta</span>
               </button>
             )}
 
             {/* BOTÓN DESCARGAR EXPEDIENTE COMPLETO ZIP */}
             <button
               onClick={handleDownloadZip}
-              disabled={isZipping}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all"
+              disabled={isZipping || confirmedPrice === null}
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all disabled:opacity-50"
             >
               {isZipping ? (
                 <>
@@ -573,6 +498,10 @@ export const DossierModal: React.FC<DossierModalProps> = ({
           
           {/* PANEL LATERAL DE DOCUMENTOS (4 COLS) */}
           <div className="md:col-span-4 border-r border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-4 space-y-3 overflow-y-auto">
+            <OfferPriceEditor tender={tender} offerPrice={confirmedPrice} onConfirmOfferPrice={onConfirmOfferPrice}
+              disabled={offerPriceLocked} hasPricedAttachments={Object.values(storedAttachments).some(file => file.offerPrice !== undefined)} />
+            {hasStaleAttachments && <p role="status" className="text-xs text-amber-800 dark:text-amber-300">Vuelve a adjuntar los documentos firmados que correspondan al precio confirmado.</p>}
+            {hasUnavailableVaultAttachments && <p role="status" className="text-xs text-amber-800 dark:text-amber-300">Los soportes vencidos o retirados de la bóveda se excluyeron del expediente.</p>}
             
             {/* FILTROS SEGMENTADOS DE DOCUMENTOS */}
             <div className="flex items-center p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl text-[11px] font-semibold">
@@ -772,6 +701,7 @@ export const DossierModal: React.FC<DossierModalProps> = ({
                   <>
                     <button
                       onClick={handlePrintCurrentDoc}
+                      disabled={!documentActionsEnabled}
                       title="Imprimir o exportar como PDF"
                       className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                     >
@@ -781,6 +711,7 @@ export const DossierModal: React.FC<DossierModalProps> = ({
 
                     <button
                       onClick={handleDownloadCurrentDoc}
+                      disabled={!documentActionsEnabled}
                       title="Descargar plantilla formal en Word (.doc)"
                       className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-xl bg-blue-600 hover:bg-blue-700 text-white transition-colors"
                     >
@@ -820,9 +751,9 @@ export const DossierModal: React.FC<DossierModalProps> = ({
               <div className="flex-1 flex flex-col overflow-hidden">
                 
                 {/* BANNER DE SUBIDA DE FORMATO O CARTA FIRMADA */}
-                {(currentDoc.id === 'letter' || currentDoc.id === 'formatos_docx' || currentDoc.template_type === 'letter' || currentDoc.id === 'carta_oferta' || currentDoc.template_type === 'economy' || currentDoc.id === 'propuesta_economica') && (
+                {requiresPrice && documentActionsEnabled && (
                   <div className="p-4 bg-slate-50 dark:bg-slate-900/80 border-b border-slate-200 dark:border-slate-800">
-                    {userAttachments[currentDoc.id] || userAttachments['formatos_firmados'] || userAttachments['signed_letter'] || signedLetter ? (
+                    {currentAttachment ? (
                       <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 flex items-center justify-between gap-3 text-xs">
                         <div className="flex items-center gap-2.5">
                           <div className="p-2 rounded-xl bg-emerald-600 text-white font-bold">
@@ -830,7 +761,7 @@ export const DossierModal: React.FC<DossierModalProps> = ({
                           </div>
                           <div>
                             <p className="font-bold text-emerald-900 dark:text-emerald-300">
-                              Documento Firmado Oficial Adjunto: <span className="underline">{userAttachments[currentDoc.id]?.name || userAttachments['formatos_firmados']?.name || userAttachments['signed_letter']?.name || signedLetter?.name}</span>
+                              Documento Firmado Oficial Adjunto: <span className="underline">{currentAttachment.name}</span>
                             </p>
                             <p className="text-[11px] text-slate-600 dark:text-slate-300">
                               Este archivo firmado sustituye la plantilla base y se empaquetará en el expediente oficial.
@@ -845,7 +776,7 @@ export const DossierModal: React.FC<DossierModalProps> = ({
                           </label>
 
                           <button
-                            onClick={() => handleRemoveAttachment(currentDoc.id)}
+                            onClick={() => handleRemoveAttachment(attachmentId)}
                             title="Eliminar archivo firmado y volver al borrador"
                             className="p-1.5 rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50"
                           >
@@ -882,9 +813,10 @@ export const DossierModal: React.FC<DossierModalProps> = ({
                 {/* VISTA PREVIA DEL DOCUMENTO FORMAL HTML EN TIEMPO REAL */}
                 <div className="flex-1 p-6 overflow-y-auto bg-slate-100/60 dark:bg-slate-900/30">
                   <div className="max-w-3xl mx-auto bg-white text-slate-900 shadow-md border border-slate-200 rounded-2xl p-8 min-h-[600px]">
-                    <div 
-                      dangerouslySetInnerHTML={{ __html: getDocHtml(currentDoc) }} 
-                    />
+                    {documentActionsEnabled
+                      ? <iframe title="Vista previa del documento" sandbox="" srcDoc={getDocHtml(currentDoc)}
+                          className="min-h-[32rem] w-full border-0 bg-white" />
+                      : <p className="text-sm text-slate-600">Confirma el precio de la oferta para generar este documento.</p>}
                   </div>
                 </div>
 

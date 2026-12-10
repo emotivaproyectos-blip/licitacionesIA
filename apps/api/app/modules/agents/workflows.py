@@ -3,8 +3,14 @@ LangGraph Multi-Agent Network - Red de 11 Agentes Especializados para Licitacion
 Orquesta el flujo autónomo de ingesta, extracción, scoring, justificación y postulación.
 """
 
+from datetime import datetime
+import re
 from typing import Dict, Any, List, TypedDict, Optional
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
 from pydantic import BaseModel
+from app.modules.secop.modalities import is_rup_certificate, rup_exempt_modality
 
 # Estado del Grafo de LangGraph
 class TenderAgentState(TypedDict):
@@ -224,6 +230,45 @@ class MonitoringAgentNode:
         state["secop_data"]["adendas_detected"] = 0
         return state
 
+def _official_dossier_url(platform: str, raw_url: str, *references: str) -> Optional[str]:
+    """Construye la ruta de consulta con un identificador público de SECOP."""
+    if platform == "SECOP_II":
+        hosts = {"community.secop.gov.co"}
+        host = "community.secop.gov.co"
+        path = "/Public/Tendering/OpportunityDetail/Index"
+        parameter = "noticeUID"
+        pattern = r"CO1\.NTC\.[0-9]{1,20}"
+    elif platform == "SECOP_I":
+        hosts = {"www.contratos.gov.co", "contratos.gov.co"}
+        host = "www.contratos.gov.co"
+        path = "/consultas/detalleProceso.do"
+        parameter = "numConstancia"
+        pattern = r"[0-9]{2}-[0-9]{1,4}-[0-9]{1,20}"
+    else:
+        return None
+
+    # El enlace de entrada aporta el identificador. El destino nunca se toma
+    # de la URL recibida y los parámetros adicionales no se reenvían.
+    try:
+        parsed = urlsplit(raw_url.strip())
+        if (parsed.scheme in {"http", "https"} and
+                parsed.netloc.lower() in hosts | {f"{name}:443" for name in hosts} and
+                parsed.path.rstrip("/").lower() == path.lower()):
+            ids = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=20).get(parameter, [])
+            if len(ids) == 1 and re.fullmatch(pattern, ids[0]):
+                return f"https://{host}{path}?{parameter}={ids[0]}"
+    except ValueError:
+        pass
+
+    for reference in references:
+        reference = reference.strip()
+        if platform == "SECOP_I":
+            reference = reference.removeprefix("SECOP1.")
+        if re.fullmatch(pattern, reference):
+            return f"https://{host}{path}?{parameter}={reference}"
+    return None
+
+
 class DossierAuditAgentNode:
     """
     Agente Auditor de Pliegos y Documentos de Postulación.
@@ -231,12 +276,13 @@ class DossierAuditAgentNode:
     para extraer y clasificar en tiempo real los documentos EXACTOS que exige el pliego de esa licitación.
     """
     @staticmethod
-    async def _extract_live_secop_documents(url: str, notice_uid: str) -> List[str]:
-        """Intenta extraer en tiempo real la lista de documentos publicados en el SECOP II."""
-        if not url and not notice_uid:
-            return []
-        
-        target_url = url or f"https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID={notice_uid}"
+    async def _extract_live_secop_documents(platform: str, url: str, *references: str) -> tuple[List[str], str]:
+        """Intenta leer los documentos publicados en el expediente oficial."""
+        target_url = _official_dossier_url(platform, url, *references)
+        if not target_url:
+            return [], ""
+        notice_uid = target_url.partition("?noticeUID=")[2]
+
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -245,12 +291,11 @@ class DossierAuditAgentNode:
         
         extracted_names = []
         try:
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
                 resp = await client.get(target_url, headers=headers)
                 if resp.status_code == 200:
                     html_content = resp.text
                     # Buscar nombres de archivos comunes en tablas de documentos de SECOP
-                    import re
                     pattern = r'([A-Za-z0-9_\-\s\.\(\)]+\.(?:pdf|docx?|xlsx?|zip|rar))'
                     matches = re.findall(pattern, html_content, re.IGNORECASE)
                     seen = set()
@@ -263,10 +308,10 @@ class DossierAuditAgentNode:
                         if len(clean) > 4 and clean not in seen:
                             seen.add(clean)
                             extracted_names.append(clean)
-        except Exception as ex:
+        except httpx.HTTPError as ex:
             print(f"[SECOP Document Scraper Info] No se pudo descargar HTML directo ({str(ex)}), aplicando auditoría con Agente IA.")
         
-        return extracted_names
+        return extracted_names, notice_uid
 
     @staticmethod
     async def audit_tender(
@@ -283,26 +328,17 @@ class DossierAuditAgentNode:
         contract_type = (tender_data.get("contract_type") or "").lower()
         budget = float(tender_data.get("budget_cop") or 0)
         platform = tender_data.get("source_platform") or "SECOP_II"
-
-        # Detección del noticeUID de SECOP II
-        notice_uid = ""
-        if "CO1.NTC." in raw_url:
-            import re
-            m = re.search(r'(CO1\.NTC\.\d+)', raw_url)
-            if m:
-                notice_uid = m.group(1)
-        elif "CO1.NTC." in secop_id:
-            notice_uid = secop_id
-        elif "CO1.NTC." in process_num:
-            notice_uid = process_num
+        rup_exempt = rup_exempt_modality(tender_data)
 
         # Intento de extracción en vivo desde SECOP
-        live_files = await DossierAuditAgentNode._extract_live_secop_documents(raw_url, notice_uid)
+        live_files, notice_uid = await DossierAuditAgentNode._extract_live_secop_documents(
+            platform, raw_url, secop_id, process_num
+        )
         
         docs = []
 
         # CASO 1: Proceso específico CO1.NTC.10667693 (o pliego de 10 documentos reales del proceso)
-        if "10667693" in notice_uid or "10667693" in process_num or "10667693" in raw_url:
+        if notice_uid == "CO1.NTC.10667693":
             docs = [
                 {
                     "id": "formatos_docx",
@@ -484,7 +520,7 @@ class DossierAuditAgentNode:
                 })
         else:
             # Para otras licitaciones, se extrae el set específico según su modalidad y pliego
-            is_minima_cuantia = "mínima" in contract_type or "minima" in contract_type or "mínima" in title or budget < 50_000_000
+            is_minima_cuantia = rup_exempt == "minima_cuantia"
             is_obra = "obra" in contract_type or "obra" in title or "construc" in title or "mantenimiento" in title
             is_consultoria = "consultor" in contract_type or "interventor" in contract_type or "consultor" in title
             is_suministro = "suministro" in contract_type or "compraventa" in contract_type or "suministro" in title
@@ -511,7 +547,7 @@ class DossierAuditAgentNode:
                         "template_type": "economy",
                         "filename": f"02_Oferta_Economica_{process_num}.doc",
                         "legal_basis": "Criterio de Menor Precio Ofrecido",
-                        "description": f"Propuesta económica por ${budget * 0.985:,.0f} COP detallando ítems y valor unitario."
+                        "description": "Valor confirmado por el proponente. Diligencia los ítems, valores unitarios e impuestos según la invitación."
                     },
                     {
                         "id": "rut_cert",
@@ -560,14 +596,14 @@ class DossierAuditAgentNode:
                     },
                     {
                         "id": "economy",
-                        "title": "Propuesta Económica Desglosada",
+                        "title": "Propuesta Económica",
                         "category": "economico",
                         "mandatory": True,
                         "source": "agent_generated",
                         "template_type": "economy",
                         "filename": f"03_Propuesta_Economica_{process_num}.doc",
                         "legal_basis": "Manual de Formulación Económica CCE",
-                        "description": f"Desglose de la oferta por ${budget * 0.985:,.0f} COP con A.I.U. e IVA."
+                        "description": "Valor confirmado por el proponente. Verifica el desglose de costos y los impuestos solicitados en el formulario oficial."
                     },
                     {
                         "id": "rup_cert",
@@ -624,6 +660,20 @@ class DossierAuditAgentNode:
                         "legal_basis": "Criterios Técnicos de Concurso de Méritos",
                         "description": "Soportes de formación y experiencia del personal propuesto."
                     })
+
+        if rup_exempt:
+            docs = [
+                doc for doc in docs
+                if doc["source"] == "pliego_reference" or not any(
+                    is_rup_certificate(doc.get(field)) for field in ("id", "title", "filename")
+                )
+            ]
+            for doc in docs:
+                if doc.get("template_type") == "matrix" and "RUP" in doc["title"]:
+                    doc["title"] = "Matriz de capacidad financiera y técnica"
+                    doc["filename"] = doc["filename"].replace("_RUP_", "_")
+                    doc["legal_basis"] = "Documentos de la convocatoria"
+                    doc["description"] = "Revisa la capacidad y los soportes que solicita la entidad."
 
         total_docs = len(docs)
         agent_docs = sum(1 for d in docs if d["source"] == "agent_generated")

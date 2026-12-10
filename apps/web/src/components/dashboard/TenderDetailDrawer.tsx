@@ -35,6 +35,8 @@ import {
 } from 'lucide-react';
 import { formatCOP, getModalitySemanticBadge } from './tenderCategories';
 import { SimilarTendersDeck } from '../SimilarTendersDeck';
+import { TenderHistoryPanel } from '../TenderHistoryPanel';
+import { getRupExemptModality, isRupCertificate } from '../../services/procurementModalities';
 import { 
   formatProcurementTitle, 
   formatProcurementDescription, 
@@ -95,7 +97,7 @@ export function TenderDetailDrawer({
   savedTenderIds,
   formatFriendlyDate
 }: TenderDetailDrawerProps) {
-  const [activeTab, setActiveTab] = useState<'matriz' | 'resumen' | 'documentos' | 'asistente'>('matriz');
+  const [activeTab, setActiveTab] = useState<'matriz' | 'resumen' | 'documentos' | 'asistente' | 'historico'>('matriz');
   const [copiedRef, setCopiedRef] = useState(false);
   const [mobileViewMode, setMobileViewMode] = useState<'detail' | 'similar'>('detail');
 
@@ -144,6 +146,7 @@ export function TenderDetailDrawer({
   );
 
   const score = typeof tender.compatibility_score === 'number' ? tender.compatibility_score : 75;
+  const rupExempt = getRupExemptModality(tender);
 
   return (
     <div className="fixed inset-0 z-50 overflow-hidden flex justify-end">
@@ -501,7 +504,7 @@ export function TenderDetailDrawer({
             </div>
 
             <div>
-              <span className="text-[10px] text-[#64748B] uppercase font-bold block">Compatibilidad RUP</span>
+              <span className="text-[10px] text-[#64748B] uppercase font-bold block">{rupExempt ? 'Compatibilidad preliminar' : 'Compatibilidad RUP'}</span>
               <span className={`font-bold inline-flex items-center gap-1 ${
                 score >= 80 ? 'text-emerald-600' : score >= 50 ? 'text-amber-600' : 'text-rose-600'
               }`}>
@@ -591,7 +594,7 @@ export function TenderDetailDrawer({
             <FileSpreadsheet className="w-3.5 h-3.5" />
             <span>Matriz & Diagnóstico</span>
             <span className="px-2 py-0.5 bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300 text-[10px] font-bold rounded-full">
-              RUP
+              {rupExempt ? 'Diagnóstico' : 'RUP'}
             </span>
           </button>
 
@@ -641,10 +644,22 @@ export function TenderDetailDrawer({
             <FileText className="w-3.5 h-3.5" />
             <span>Resumen del Proceso</span>
           </button>
+          {tender.source_platform === 'SECOP_II' && (
+            <button type="button" onClick={() => setActiveTab('historico')} aria-pressed={activeTab === 'historico'}
+              className={`py-3 text-xs font-bold border-b-2 transition-colors flex items-center gap-2 whitespace-nowrap ${activeTab === 'historico'
+                ? 'border-[#0B5FFF] text-[#0B5FFF] dark:text-blue-400'
+                : 'border-transparent text-[#64748B] hover:text-[#0B1739] dark:hover:text-slate-200'}`}>
+              <TrendingUp className="w-3.5 h-3.5" />
+              <span>Histórico SECOP II</span>
+            </button>
+          )}
         </div>
 
         {/* 3. ÁREA DE CONTENIDO SCROLLEABLE */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {activeTab === 'historico' && tender.source_platform === 'SECOP_II' && (
+            <TenderHistoryPanel key={tender.secop_id} processId={tender.secop_id} />
+          )}
           
           {/* PESTAÑA: RESUMEN */}
           {activeTab === 'resumen' && (
@@ -713,7 +728,18 @@ export function TenderDetailDrawer({
           )}
 
           {/* PESTAÑA: MATRIZ & DIAGNÓSTICO RUP */}
-          {activeTab === 'matriz' && (() => {
+          {activeTab === 'matriz' && rupExempt && (
+            <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-sm dark:border-slate-800 dark:bg-slate-900">
+              <h3 className="font-bold">RUP · No aplica</h3>
+              <p>{rupExempt === 'contratacion_directa' ? 'Contratación directa' : 'Mínima cuantía'}. Consulta los documentos de la convocatoria para verificar cómo acreditar los requisitos aplicables.</p>
+              {Boolean(tender.missing_requirements?.length) && (
+                <ul className="list-disc space-y-1 pl-5">
+                  {tender.missing_requirements.filter((item: string) => !isRupCertificate(item)).map((item: string) => <li key={item}>{item}</li>)}
+                </ul>
+              )}
+            </section>
+          )}
+          {activeTab === 'matriz' && !rupExempt && (() => {
             const basePageOffset = Math.abs(
               (tender.id || tender.secop_id || 'pliego')
                 .split('')
@@ -1128,7 +1154,7 @@ export function TenderDetailDrawer({
           {/* PESTAÑA: DOCUMENTOS Y CHECKLIST */}
           {activeTab === 'documentos' && (() => {
             // Documentos exigidos (del pliego o lista estándar oficial)
-            const requiredDocs = (tender.required_documents && tender.required_documents.length > 0)
+            const requiredDocs = ((tender.required_documents && tender.required_documents.length > 0)
               ? tender.required_documents
               : [
                   'Carta de Presentación de la Oferta (Anexo N° 1)',
@@ -1136,7 +1162,7 @@ export function TenderDetailDrawer({
                   'Póliza de Seriedad de la Oferta expedida por Aseguradora',
                   'Certificado de Pago de Aportes a Seguridad Social y Parafiscales',
                   'Acreditación de Cumplimiento de Especificaciones Técnicas'
-                ];
+                ]).filter((item: string) => !rupExempt || !isRupCertificate(item));
 
             // Puntos fuertes acreditados (reasons)
             let strengthsList: string[] = [];

@@ -5,6 +5,7 @@ Calcula la compatibilidad objetiva y justificada entre una empresa y una licitac
 
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
+from app.modules.secop.modalities import rup_exempt_modality
 
 class EvaluationResult(BaseModel):
     overall_score: float = Field(..., description="Score final de 0.0 a 100.0")
@@ -30,9 +31,14 @@ class CompatibilityEngine:
         reasons: List[str] = []
         risks: List[str] = []
         missing_docs: List[str] = []
+        rup_exempt = rup_exempt_modality({
+            **tender_requirements,
+            "is_minima_cuantia": is_minima_cuantia or tender_requirements.get("is_minima_cuantia"),
+        })
+        is_direct = rup_exempt == "contratacion_directa"
 
         # Caso especial Mínima Cuantía: Ley 1150 de 2007 Art 6 Parágrafo 1 (No exige RUP ni índices financieros)
-        if is_minima_cuantia or "minima" in str(tender_requirements.get("contract_type", "")).lower():
+        if rup_exempt == "minima_cuantia":
             financial_score = 100.0
             reasons.append("✓ Mínima Cuantía (Ley 1150/2007 Art. 6 Par. 1): No se exige RUP ni capacidad financiera habilitante mediante índices de liquidez o endeudamiento.")
 
@@ -95,6 +101,9 @@ class CompatibilityEngine:
                 confidence_level=95.0
             )
         
+        if is_direct:
+            reasons.append("Contratación directa: el RUP no se exige. La entidad verifica directamente los soportes aplicables.")
+
         # 1. EVALUACIÓN FINANCIERA (Reglas duras SECOP)
         financial_score = 100.0
         
@@ -150,10 +159,11 @@ class CompatibilityEngine:
 
         if not unspsc_matched:
             experience_score -= 40.0
-            reasons.append(f"✗ No se registran contratos RUP en la clasificación UNSPSC exigida: {required_unspsc}.")
+            source = "soportes de experiencia" if is_direct else "contratos RUP"
+            reasons.append(f"✗ No se registran {source} en la clasificación UNSPSC exigida: {required_unspsc}.")
             risks.append("Falta experiencia acreditada en la clasificación UNSPSC específica.")
         else:
-            reasons.append("✓ Clasificación UNSPSC compatible acreditada en RUP (Decreto 1082/2015).")
+            reasons.append("✓ Clasificación UNSPSC compatible con los soportes disponibles." if is_direct else "✓ Clasificación UNSPSC compatible acreditada en RUP (Decreto 1082/2015).")
 
         if matched_smmlv < req_smmlv:
             experience_score -= 30.0
@@ -173,7 +183,11 @@ class CompatibilityEngine:
 
         if overall_score >= 80.0:
             verdict = "RECOMMENDED"
-            summary_reason = "La empresa cumple con solvencia los índices financieros y la experiencia RUP requerida en los pliegos de condiciones."
+            summary_reason = (
+                "Diagnóstico preliminar favorable. Valida los soportes exigidos para esta contratación directa."
+                if is_direct else
+                "La empresa cumple con solvencia los índices financieros y la experiencia RUP requerida en los pliegos de condiciones."
+            )
         elif overall_score >= 50.0:
             verdict = "RISKY"
             summary_reason = "La empresa cumple parcialmente. Se requiere subsanar experiencia o evaluar participación en Consorcio/UT."

@@ -68,6 +68,7 @@ import { SubscriptionModal } from './components/SubscriptionModal';
 import { DossierModal } from './components/DossierModal';
 import { SubmissionWizardModal } from './components/SubmissionWizardModal';
 import { ApplicationsHistoryModal } from './components/ApplicationsHistoryModal';
+import { ContractsModal } from './components/ContractsModal';
 import { CompanyVaultModal } from './components/CompanyVaultModal';
 import { PlanGateModal, GateFeatureType } from './components/PlanGateModal';
 import { ConsortiumSimulatorModal } from './components/ConsortiumSimulatorModal';
@@ -117,7 +118,10 @@ import {
   ApplicationRecord 
 } from './services/submissionsService';
 import { RequiredDossierDoc, AttachedFileInfo, getTenderRequiredDocuments } from './services/dossierGenerator';
-import { supabase, signOutUser, getUserProfile, syncUserProfile } from './services/supabase';
+import { isValidOfferPrice } from './services/offerPricing';
+import { getRupExemptModality } from './services/procurementModalities';
+import { supabase, signOutUser, getUserProfile, getCurrentUser } from './services/supabase';
+import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { 
   TenderDTO, 
   fetchLiveTenders, 
@@ -157,6 +161,7 @@ interface CompanyProfile {
   profile_completeness?: number;
   declared_activity?: string;
   tax_status?: string;
+  has_secop_account?: boolean;
 }
 
 interface EvaluatedTender extends TenderDTO {
@@ -249,8 +254,52 @@ function renderMessageContent(content: string) {
 }
 
 export default function App() {
-  const [currentView, setCurrentView] = useState<'landing' | 'dashboard' | 'terms' | 'privacy'>('landing');
-  const [previousView, setPreviousView] = useState<'landing' | 'dashboard'>('landing');
+  const [account, setAccount] = useState<SupabaseUser | null>(null);
+  const [newAccountId, setNewAccountId] = useState<string>();
+  useEffect(() => {
+    let version = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      const current = ++version;
+      clearTimeout(timer);
+      if (!session?.user || session.user.is_anonymous) {
+        setAccount(null);
+        setNewAccountId(undefined);
+        return;
+      }
+      setAccount(previous => previous?.id === session.user.id ? previous : null);
+      // Consultar Auth fuera de su callback para evitar bloquear el refresco.
+      timer = setTimeout(() => {
+        void getCurrentUser().catch(() => null).then(verified => {
+          if (current === version) setAccount(verified?.id === session.user.id ? verified : null);
+        });
+      }, 0);
+    });
+    return () => {
+      version++;
+      clearTimeout(timer);
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  return (
+    <LicitiaApp key={account?.id ?? 'guest'} account={account}
+      startOnboarding={Boolean(account && newAccountId === account.id)}
+      onAuthenticated={(user, isNewUser) => {
+        if (isNewUser) setNewAccountId(user.id);
+      }}
+    />
+  );
+}
+
+function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
+  account: SupabaseUser | null;
+  startOnboarding: boolean;
+  onAuthenticated: (user: SupabaseUser, isNewUser?: boolean) => void;
+}) {
+  const accountId = account?.id;
+  const [currentView, setCurrentView] = useState<'landing' | 'dashboard' | 'terms' | 'privacy'>(account ? 'dashboard' : 'landing');
+  const [previousView, setPreviousView] = useState<'landing' | 'dashboard'>(account ? 'dashboard' : 'landing');
   const [isDarkMode, setIsDarkMode] = useState<boolean>(false);
   const [showCompanyModal, setShowCompanyModal] = useState<boolean>(false);
   const [filterTab, setFilterTab] = useState<'all' | 'high_match' | 'partial_match' | 'low_match'>('all');
@@ -271,18 +320,18 @@ export default function App() {
   const [lastSyncTime, setLastSyncTime] = useState<Date>(new Date());
 
   // ESTADO DE LICITACIONES GUARDADAS (FAVORITAS) Y RECOMENDACIONES
-  const [savedTendersList, setSavedTendersList] = useState<TenderDTO[]>(() => getSavedTenders());
-  const [savedTenderIds, setSavedTenderIds] = useState<Set<string>>(() => getSavedTenderIds());
-  const [recentSearches, setRecentSearches] = useState<string[]>(() => getRecentSearches());
-  const [recentViews, setRecentViews] = useState<TenderDTO[]>(() => getRecentViewedTenders());
+  const [savedTendersList, setSavedTendersList] = useState<TenderDTO[]>(() => getSavedTenders(accountId));
+  const [savedTenderIds, setSavedTenderIds] = useState<Set<string>>(() => getSavedTenderIds(accountId));
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => getRecentSearches(accountId));
+  const [recentViews, setRecentViews] = useState<TenderDTO[]>(() => getRecentViewedTenders(accountId));
 
   // Almacenamiento persistente del perfil empresarial real
-  const STORAGE_COMPANY_KEY = 'licitia_company_profile_v1';
+  const storageCompanyKey = accountId && `licitia_company_profile_v2:${accountId}`;
 
   function getStoredCompanyProfile(): CompanyProfile | null {
-    if (typeof window === 'undefined') return null;
+    if (!storageCompanyKey || typeof window === 'undefined') return null;
     try {
-      const raw = localStorage.getItem(STORAGE_COMPANY_KEY);
+      const raw = localStorage.getItem(storageCompanyKey);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object' && parsed.name) return parsed;
@@ -294,9 +343,9 @@ export default function App() {
   }
 
   function storeCompanyProfile(comp: CompanyProfile): void {
-    if (typeof window === 'undefined') return;
+    if (!storageCompanyKey || typeof window === 'undefined') return;
     try {
-      localStorage.setItem(STORAGE_COMPANY_KEY, JSON.stringify(comp));
+      localStorage.setItem(storageCompanyKey, JSON.stringify(comp));
     } catch (e) {
       console.warn('Error saving stored company profile:', e);
     }
@@ -326,8 +375,8 @@ export default function App() {
   // ESTADO AUTHENTICACIÓN Y ONBOARDING RUP
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authInitialTab, setAuthInitialTab] = useState<'login' | 'signup' | 'magic'>('login');
-  const [isOnboardingOpen, setIsOnboardingOpen] = useState(false);
-  const [userSession, setUserSession] = useState<{ email: string; companyName?: string; organizationId?: string } | null>(null);
+  const [isOnboardingOpen, setIsOnboardingOpen] = useState(startOnboarding);
+  const [userSession, setUserSession] = useState<{ email: string; companyName?: string; organizationId?: string } | null>(account ? { email: account.email ?? '' } : null);
 
   // ESTADO MONETIZACIÓN SAAS Y PLANES CON RESTRICCIONES
   const [isSubModalOpen, setIsSubModalOpen] = useState(false);
@@ -354,26 +403,27 @@ export default function App() {
   const [isConsortiumModalOpen, setIsConsortiumModalOpen] = useState(false);
   const [isSubmissionWizardOpen, setIsSubmissionWizardOpen] = useState(false);
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
+  const [contractsView, setContractsView] = useState<{ application?: ApplicationRecord } | null>(null);
   const [isCompanyVaultOpen, setIsCompanyVaultOpen] = useState(false);
   const [isMarketIntelligenceOpen, setIsMarketIntelligenceOpen] = useState(false);
   const [activeCitation, setActiveCitation] = useState<RequirementCitation | null>(null);
   const [isCitationModalOpen, setIsCitationModalOpen] = useState(false);
   const [isEmailAlertsOpen, setIsEmailAlertsOpen] = useState(false);
   const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
-  const [vaultDocs, setVaultDocs] = useState<VaultDocument[]>(() => loadCompanyVault(company.nit, company.name));
-  const [applicationsHistory, setApplicationsHistory] = useState<ApplicationRecord[]>(() => getApplicationsHistory(company.nit));
+  const [vaultDocs, setVaultDocs] = useState<VaultDocument[]>(() => loadCompanyVault(company.nit, accountId));
+  const [applicationsHistory, setApplicationsHistory] = useState<ApplicationRecord[]>(() => getApplicationsHistory(company.nit, accountId));
   const [submittedTenders, setSubmittedTenders] = useState<Record<string, { radicadoCode: string; submittedAt: string }>>({});
-  const [signedLetters, setSignedLetters] = useState<Record<string, File>>({});
+  const [confirmedOfferPrices, setConfirmedOfferPrices] = useState<Record<string, number>>({});
   const [dossierDocsMap, setDossierDocsMap] = useState<Record<string, RequiredDossierDoc[]>>({});
   const [dossierAttachmentsMap, setDossierAttachmentsMap] = useState<Record<string, Record<string, AttachedFileInfo>>>({});
 
   // Sincronizar historial de postulaciones y bóveda cuando cambia la empresa / cuenta activa
   useEffect(() => {
-    const history = getApplicationsHistory(company.nit);
+    const history = getApplicationsHistory(company.nit, accountId);
     setApplicationsHistory(history);
-    const loadedVault = loadCompanyVault(company.nit, company.name);
+    const loadedVault = loadCompanyVault(company.nit, accountId);
     setVaultDocs(loadedVault);
-  }, [company.nit, company.name]);
+  }, [company.nit, accountId]);
 
   // Salvaguarda: Asegurar que el simulador de consorcios nunca se abra si el usuario no tiene plan Enterprise
   useEffect(() => {
@@ -385,82 +435,53 @@ export default function App() {
 
   // Sincronizar licitaciones guardadas e intereses del usuario
   useEffect(() => {
-    setSavedTendersList(getSavedTenders(company.nit));
-    setSavedTenderIds(getSavedTenderIds(company.nit));
-    setRecentSearches(getRecentSearches(company.nit));
-    setRecentViews(getRecentViewedTenders(company.nit));
+    setSavedTendersList(getSavedTenders(accountId));
+    setSavedTenderIds(getSavedTenderIds(accountId));
+    setRecentSearches(getRecentSearches(accountId));
+    setRecentViews(getRecentViewedTenders(accountId));
 
     const syncSaved = () => {
-      setSavedTendersList(getSavedTenders(company.nit));
-      setSavedTenderIds(getSavedTenderIds(company.nit));
+      setSavedTendersList(getSavedTenders(accountId));
+      setSavedTenderIds(getSavedTenderIds(accountId));
     };
     window.addEventListener(SAVED_TENDERS_CHANGE_EVENT, syncSaved);
     return () => window.removeEventListener(SAVED_TENDERS_CHANGE_EVENT, syncSaved);
-  }, [company.nit]);
+  }, [accountId]);
 
   const handleToggleSaveTender = useCallback((tender: TenderDTO) => {
-    toggleSaveTender(tender, company.nit);
-    setSavedTendersList(getSavedTenders(company.nit));
-    setSavedTenderIds(getSavedTenderIds(company.nit));
-  }, [company.nit]);
+    toggleSaveTender(tender, accountId);
+    setSavedTendersList(getSavedTenders(accountId));
+    setSavedTenderIds(getSavedTenderIds(accountId));
+  }, [accountId]);
 
-  // Escuchar sesión activa de Supabase (OAuth de Google, Magic Link o Login con contraseña)
   useEffect(() => {
-    const handleUserSession = async (u: any) => {
-      if (!u) {
-        setUserSession(null);
-        return;
-      }
-      try {
-        const profile = await syncUserProfile(u);
-        const meta = u.user_metadata || {};
-        const compName = profile?.organization?.name || meta.company_name || meta.full_name || meta.name || u.email?.split('@')[0];
-        const compNit = profile?.organization?.nit || meta.nit || '901.452.890-1';
+    if (startOnboarding) setIsOnboardingOpen(true);
+  }, [startOnboarding]);
 
-        const orgId = profile?.organization_id;
-        setUserSession({ email: u.email || '', companyName: compName, organizationId: orgId });
-
-        if (orgId) {
-          syncPlanWithServer(orgId).then((activePlan) => {
-            if (activePlan) {
-              setCurrentPlanId(activePlan);
-            }
-          });
-        }
-
-        setCompany(prev => ({
-          ...prev,
-          name: compName || prev.name,
-          nit: compNit || prev.nit
-        }));
-        setFormCompany(prev => ({
-          ...prev,
-          name: compName || prev.name,
-          nit: compNit || prev.nit
-        }));
-      } catch (err) {
-        console.warn('Error handling user session profile:', err);
-      }
-    };
-
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session?.user) {
-        handleUserSession(session.user);
+  useEffect(() => {
+    if (!account) return;
+    let active = true;
+    void getUserProfile(account.id).then(profile => {
+      if (!active) return;
+      const meta = account.user_metadata;
+      const name = profile?.organization?.name || meta.company_name || meta.full_name || meta.name;
+      const nit = profile?.organization?.nit || meta.nit;
+      const organizationId = profile?.organization ? profile.organization_id : undefined;
+      setUserSession({ email: account.email ?? '', companyName: name, organizationId });
+      const applyCompany = (previous: CompanyProfile) => ({
+        ...previous, name: name || previous.name, nit: nit || previous.nit,
+      });
+      setCompany(applyCompany);
+      setFormCompany(applyCompany);
+      if (organizationId) {
+        void syncPlanWithServer(organizationId).then(plan => {
+          if (active) setCurrentPlanId(plan);
+        });
       }
     });
+    return () => { active = false; };
+  }, [account]);
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (session?.user) {
-        handleUserSession(session.user);
-      } else {
-        setUserSession(null);
-      }
-    });
-
-    return () => {
-      subscription.unsubscribe();
-    };
-  }, []);
 
   const handleLogout = async () => {
     try {
@@ -469,6 +490,7 @@ export default function App() {
       console.error('Error signing out:', e);
     }
     setUserSession(null);
+    setContractsView(null);
     setCurrentView('landing');
   };
 
@@ -588,8 +610,8 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
   useEffect(() => {
     const timer = setTimeout(() => {
       if (searchTerm.trim().length >= 3) {
-        recordUserSearch(searchTerm.trim(), company.nit);
-        setRecentSearches(getRecentSearches(company.nit));
+        recordUserSearch(searchTerm.trim(), accountId);
+        setRecentSearches(getRecentSearches(accountId));
         loadOfficialTenders(searchTerm.trim(), true, platformFilter, modalityFilter);
       } else if (searchTerm.trim().length === 0 && activeSector === 'todos') {
         loadOfficialTenders(undefined, true, platformFilter, modalityFilter);
@@ -742,16 +764,14 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     const tendersToEvaluate = Array.from(tendersToEvaluateMap.values());
 
     const evaluated: EvaluatedTender[] = tendersToEvaluate.map(t => {
-      const isMinima = Boolean(
-        t.is_minima_cuantia || 
-        (t.contract_type && t.contract_type.toLowerCase().includes('mínima')) || 
-        (t.modalidad_de_contratacion && t.modalidad_de_contratacion.toLowerCase().includes('mínima'))
-      );
+      const rupExempt = getRupExemptModality(t);
+      const isMinima = rupExempt === 'minima_cuantia';
+      const isDirect = rupExempt === 'contratacion_directa';
       const isWithoutRupRoute = company.onboarding_route === 'without_rup_minima_cuantia';
 
-      const minLiquidity = t.min_liquidity_required || (t.budget_smmlv > 1000 ? 2.0 : 1.5);
-      const maxDebt = t.max_debt_allowed || 0.50;
-      const minSmmlv = t.min_smmlv_required || Number(Math.max(50, t.budget_smmlv * 0.7).toFixed(1));
+      const minLiquidity = t.min_liquidity_required ?? (isDirect ? 0 : t.budget_smmlv > 1000 ? 2.0 : 1.5);
+      const maxDebt = t.max_debt_allowed ?? (isDirect ? 1 : 0.50);
+      const minSmmlv = t.min_smmlv_required ?? (isDirect ? 0 : Number(Math.max(50, t.budget_smmlv * 0.7).toFixed(1)));
       const reqUnspsc = t.required_unspsc || t.unspsc_codes || ['80101500'];
 
       const unspscEval = evaluateUnspscCompatibility(
@@ -793,6 +813,24 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           score -= 10;
           missing_requirements.push(`Clasificación UNSPSC sugerida: [${unspscEval.missingCodes.join(', ')}]. No registras coincidencia exacta, pero puedes acreditar capacidad técnica directa en la propuesta.`);
         }
+      } else if (isDirect) {
+        reasons.push('Contratación directa: el RUP no se exige. La entidad verifica los soportes que correspondan.');
+        liquidityPasses = t.min_liquidity_required == null || liquidityRatio >= minLiquidity;
+        debtPasses = t.max_debt_allowed == null || debtRatio <= maxDebt;
+        experiencePasses = t.min_smmlv_required == null || company.smmlv_experience >= minSmmlv;
+        if (!liquidityPasses) {
+          score -= 35;
+          missing_requirements.push('Acredita la liquidez solicitada con los soportes definidos por la entidad.');
+        }
+        if (!debtPasses) {
+          score -= 25;
+          missing_requirements.push('Verifica el tope de endeudamiento solicitado por la entidad.');
+        }
+        if (!experiencePasses) {
+          score -= 30;
+          missing_requirements.push('Acredita la experiencia solicitada mediante los soportes indicados por la entidad.');
+        }
+        if (!unspscEval.passes) reasons.push('Revisa la afinidad entre tu actividad y el objeto del proceso.');
       } else {
         // PROCESOS ORDINARIOS QUE EXIGEN RUP (Licitación Pública, Selección Abreviada, etc.)
         if (isWithoutRupRoute) {
@@ -838,7 +876,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         } else {
           score -= 20;
           missing_requirements.push(`Códigos UNSPSC en RUP: No registras la clasificación ${unspscEval.missingCodes.join(', ')} requerida para este objeto contractual.`);
-          risks.push(`Sin clasificación UNSPSC coincidente en el certificado RUP.`);
+          risks.push('Sin clasificación UNSPSC coincidente en el certificado RUP.');
         }
       }
 
@@ -847,6 +885,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       let verdict: 'RECOMMENDED' | 'RISKY' | 'NOT_RECOMMENDED' = 'RECOMMENDED';
       let executive_summary = isMinima
         ? `Proceso de Mínima Cuantía en ${t.source_platform.replace('_', ' ')}. La empresa ${company.name} cuenta con perfil habilitado para presentar oferta sin requerir RUP.`
+        : isDirect ? 'Proceso de contratación directa. Revisa los requisitos y el canal de participación definidos por la entidad.'
         : `La empresa ${company.name} cumple satisfactoriamente el 100% de los requisitos de habilitación para esta convocatoria abierta de ${t.source_platform.replace('_', ' ')}.`;
       let strategy_recommendation = isMinima
         ? 'Presentar oferta económica de menor valor y adjuntar anexo de especificaciones técnicas directamente en SECOP.'
@@ -859,11 +898,14 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         executive_summary = `La empresa ${company.name} tiene un Match Parcial del ${score}%. Cumple los indicadores base pero presenta ${missing_requirements.length} observación(es) en requisitos o afinidad.`;
         strategy_recommendation = isMinima 
           ? `Verificar términos de la invitación y precisar la clasificación técnica de los bienes/servicios ofertados.`
+          : isDirect ? 'Verifica qué soportes solicita la entidad y acredita directamente tu experiencia y capacidad cuando corresponda.'
           : `Puedes postularte realizando una actualización de contratos en el RUP o sumando un socio menor en Unión Temporal.`;
       } else {
         verdict = 'NOT_RECOMMENDED';
         executive_summary = `La empresa ${company.name} presenta un Match Bajo (${score}%). Registra ${missing_requirements.length} brechas de habilitación frente al pliego.`;
-        strategy_recommendation = isWithoutRupRoute
+        strategy_recommendation = isDirect
+          ? 'Contrasta las brechas con la invitación y verifica cómo acreditar directamente los requisitos de la entidad.'
+          : isWithoutRupRoute && !rupExempt
           ? `Este proceso exige RUP. Se recomienda participar en procesos de Mínima Cuantía o asociarse con un contratista que aporte RUP.`
           : `Se recomienda conformar una Unión Temporal o Consorcio con un socio estratégico que aporte la experiencia técnica o financiera faltante.`;
       }
@@ -972,7 +1014,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           'Acreditación de Cumplimiento de Especificaciones Técnicas Requeridas'
         ] : [
           'Carta de Presentación de la Oferta (Anexo N° 1)',
-          'Certificación RUP Vigente con Estados Financieros',
+          ...(isDirect ? [] : ['Certificación RUP Vigente con Estados Financieros']),
           'Póliza de Seriedad de la Oferta expedida por Aseguradora',
           'Certificado de Pago de Aportes a Seguridad Social y Parafiscales',
           'Acreditación de Cumplimiento de Especificaciones Técnicas'
@@ -1030,8 +1072,8 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       setSelectedTender(tender as EvaluatedTender);
     }
 
-    recordTenderView(tender, company.nit);
-    setRecentViews(getRecentViewedTenders(company.nit));
+    recordTenderView(tender, accountId);
+    setRecentViews(getRecentViewedTenders(accountId));
   };
 
   // Licitaciones personalizadas recomendadas para el usuario (Feed superior)
@@ -1266,7 +1308,19 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     ? ((formCompany.total_liabilities / formCompany.total_assets) * 100).toFixed(1)
     : '0.0';
 
-  const selectedSubmission = selectedTender ? submittedTenders[selectedTender.id] : null;
+  const draftKey = selectedTender ? JSON.stringify([userSession?.email, company.nit || company.name, selectedTender.source_platform, selectedTender.id]) : '';
+  const selectedSubmission = draftKey ? submittedTenders[draftKey] : null;
+  const confirmOfferPrice = (price: number) => {
+    if (!selectedTender || selectedSubmission || !isValidOfferPrice(price, selectedTender.budget_cop)) return;
+    setConfirmedOfferPrices(previous => ({ ...previous, [draftKey]: price }));
+  };
+  const updateDossierAttachments = useCallback((update: (previous: Record<string, AttachedFileInfo>) => Record<string, AttachedFileInfo>) => {
+    setDossierAttachmentsMap(previous => {
+      const current = previous[draftKey] || {};
+      const updated = update(current);
+      return current === updated ? previous : { ...previous, [draftKey]: updated };
+    });
+  }, [draftKey]);
 
   if (currentView === 'privacy') {
     return (
@@ -1287,26 +1341,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           onOpenTerms={handleOpenTerms}
           onOpenPrivacy={handleOpenPrivacy}
           initialTab={authInitialTab}
-          onSuccess={(user, isNewUser) => {
-            setUserSession({ email: user.email, companyName: user.companyName });
-            if (user.companyName || user.nit) {
-              setCompany(prev => ({
-                ...prev,
-                name: user.companyName || prev.name,
-                nit: user.nit || prev.nit
-              }));
-              setFormCompany(prev => ({
-                ...prev,
-                name: user.companyName || prev.name,
-                nit: user.nit || prev.nit
-              }));
-            }
-            setIsAuthModalOpen(false);
-            setCurrentView('dashboard');
-            if (isNewUser) {
-              setIsOnboardingOpen(true);
-            }
-          }}
+          onSuccess={onAuthenticated}
         />
       </div>
     );
@@ -1331,32 +1366,13 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           onOpenTerms={handleOpenTerms}
           onOpenPrivacy={handleOpenPrivacy}
           initialTab={authInitialTab}
-          onSuccess={(user, isNewUser) => {
-            setUserSession({ email: user.email, companyName: user.companyName });
-            if (user.companyName || user.nit) {
-              setCompany(prev => ({
-                ...prev,
-                name: user.companyName || prev.name,
-                nit: user.nit || prev.nit
-              }));
-              setFormCompany(prev => ({
-                ...prev,
-                name: user.companyName || prev.name,
-                nit: user.nit || prev.nit
-              }));
-            }
-            setIsAuthModalOpen(false);
-            setCurrentView('dashboard');
-            if (isNewUser) {
-              setIsOnboardingOpen(true);
-            }
-          }}
+          onSuccess={onAuthenticated}
         />
       </div>
     );
   }
 
-  if (currentView === 'landing') {
+  if (currentView === 'landing' || !account) {
     return (
       <div className={isDarkMode ? 'dark' : 'light'}>
         <LandingPage
@@ -1377,31 +1393,13 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           onOpenTerms={handleOpenTerms}
           onOpenPrivacy={handleOpenPrivacy}
           initialTab={authInitialTab}
-          onSuccess={(user, isNewUser) => {
-            setUserSession({ email: user.email, companyName: user.companyName });
-            if (user.companyName || user.nit) {
-              setCompany(prev => ({
-                ...prev,
-                name: user.companyName || prev.name,
-                nit: user.nit || prev.nit
-              }));
-              setFormCompany(prev => ({
-                ...prev,
-                name: user.companyName || prev.name,
-                nit: user.nit || prev.nit
-              }));
-            }
-            setIsAuthModalOpen(false);
-            setCurrentView('dashboard');
-            if (isNewUser) {
-              setIsOnboardingOpen(true);
-            }
-          }}
+          onSuccess={onAuthenticated}
         />
 
         {/* ASISTENTE ONBOARDING RUP CON CARGA DE PDF */}
         <OnboardingWizard
           isOpen={isOnboardingOpen}
+          accountId={accountId}
           onClose={() => setIsOnboardingOpen(false)}
           initialCompanyName={company.name}
           initialNit={company.nit}
@@ -1461,6 +1459,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         }}
         onOpenSubModal={() => setIsSubModalOpen(true)}
         onOpenHistoryModal={() => setIsHistoryModalOpen(true)}
+        onOpenContractsModal={() => setContractsView({})}
         onOpenVaultModal={() => setIsCompanyVaultOpen(true)}
         onOpenMarketIntelligence={() => setIsMarketIntelligenceOpen(true)}
         onOpenEmailAlerts={() => setIsEmailAlertsOpen(true)}
@@ -1761,105 +1760,109 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       {/* MODAL DE PREVISUALIZACIÓN Y DESCARGA REAL DEL EXPEDIENTE */}
       {selectedTender && (
         <DossierModal
+          accountId={accountId}
+          key={draftKey}
           isOpen={isDossierModalOpen}
           onClose={() => setIsDossierModalOpen(false)}
           company={company}
           tender={selectedTender}
-          signedLetter={signedLetters[selectedTender.id] || null}
-          dossierDocs={dossierDocsMap[selectedTender.id]}
+          offerPrice={confirmedOfferPrices[draftKey] ?? null}
+          onConfirmOfferPrice={confirmOfferPrice}
+          offerPriceLocked={Boolean(selectedSubmission)}
+          dossierDocs={dossierDocsMap[draftKey]}
           onDocListChange={(docs) => {
             setDossierDocsMap(prev => ({
               ...prev,
-              [selectedTender.id]: docs
+              [draftKey]: docs
             }));
           }}
-          userAttachments={dossierAttachmentsMap[selectedTender.id] || {}}
-          onAttachmentsChange={(atts) => {
-            setDossierAttachmentsMap(prev => ({
-              ...prev,
-              [selectedTender.id]: atts
-            }));
-          }}
-          onSignedLetterChange={(file) => {
-            setSignedLetters(prev => {
-              const updated = { ...prev };
-              if (file) {
-                updated[selectedTender.id] = file;
-              } else {
-                delete updated[selectedTender.id];
-              }
-              return updated;
-            });
-          }}
+          userAttachments={dossierAttachmentsMap[draftKey] || {}}
+          vaultDocs={vaultDocs}
+          onAttachmentsChange={updateDossierAttachments}
           onOpenVault={() => setIsCompanyVaultOpen(true)}
-          onStartSubmission={() => setIsSubmissionWizardOpen(true)}
+          onStartSubmission={selectedSubmission ? undefined : () => {
+            setIsDossierModalOpen(false);
+            setIsSubmissionWizardOpen(true);
+          }}
+        />
+      )}
+
+      {contractsView && (
+        <ContractsModal
+          key={userSession?.email}
+          companyNit={company.nit}
+          initialApplication={contractsView.application}
+          vaultDocs={vaultDocs}
+          vaultOpen={isCompanyVaultOpen}
+          onOpenVault={() => setIsCompanyVaultOpen(true)}
+          onClose={() => setContractsView(null)}
         />
       )}
 
       {/* MODAL BÓVEDA DOCUMENTAL EMPRESARIAL */}
       <CompanyVaultModal
+        accountId={accountId}
         isOpen={isCompanyVaultOpen}
         onClose={() => setIsCompanyVaultOpen(false)}
         company={company}
+        tender={isDossierModalOpen ? selectedTender ?? undefined : undefined}
+        initialView={contractsView ? 'documents' : 'checklist'}
+        onSecopAccountChange={(has_secop_account) => {
+          const updated = { ...company, has_secop_account };
+          setCompany(updated);
+          setFormCompany(previous => ({ ...previous, has_secop_account }));
+          storeCompanyProfile(updated);
+        }}
         onVaultUpdated={(updated) => setVaultDocs(updated)}
       />
 
       {/* MODAL ASISTENTE INTERACTIVO DE RADICACIÓN SECOP */}
       {selectedTender && (
         <SubmissionWizardModal
+          accountId={accountId}
+          key={draftKey + ':' + (userSession?.email ?? company.email ?? '')}
           isOpen={isSubmissionWizardOpen}
           onClose={() => setIsSubmissionWizardOpen(false)}
           company={company}
           tender={selectedTender}
           userEmail={userSession?.email || company.email}
-          signedLetter={signedLetters[selectedTender.id] || null}
-          dossierDocs={dossierDocsMap[selectedTender.id]}
-          userAttachments={dossierAttachmentsMap[selectedTender.id] || {}}
-          onAttachmentsChange={(atts) => {
-            setDossierAttachmentsMap(prev => ({
-              ...prev,
-              [selectedTender.id]: atts
-            }));
-          }}
-          onSignedLetterChange={(file) => {
-            setSignedLetters(prev => {
-              const updated = { ...prev };
-              if (file) {
-                updated[selectedTender.id] = file;
-              } else {
-                delete updated[selectedTender.id];
-              }
-              return updated;
-            });
-          }}
+          offerPrice={confirmedOfferPrices[draftKey] ?? null}
+          onConfirmOfferPrice={confirmOfferPrice}
+          dossierDocs={dossierDocsMap[draftKey]}
+          userAttachments={dossierAttachmentsMap[draftKey] || {}}
+          vaultDocs={vaultDocs}
+          onAttachmentsChange={updateDossierAttachments}
           onSubmissionComplete={(info) => {
             setSubmittedTenders(prev => ({
               ...prev,
-              [info.tenderId]: {
+              [draftKey]: {
                 radicadoCode: info.radicadoCode,
                 submittedAt: info.submittedAt
               }
             }));
 
             // Registrar automáticamente en el historial de postulaciones
-            if (selectedTender) {
+            if (selectedTender && !getApplicationsHistory(company.nit, accountId).some(record =>
+              record.tenderId === info.tenderId && record.radicadoCode === info.radicadoCode)) {
               addApplicationRecord({
                 tenderId: selectedTender.id,
+                secopId: selectedTender.secop_id,
                 processNumber: selectedTender.process_number,
                 entityName: selectedTender.entity_name,
                 entityNit: selectedTender.entity_nit,
                 title: selectedTender.title,
                 sourcePlatform: selectedTender.source_platform,
                 budgetCop: selectedTender.budget_cop,
-                proposedValue: selectedTender.budget_cop * 0.985,
+                proposedValue: info.proposedValue,
                 radicadoCode: info.radicadoCode,
                 submittedAt: info.submittedAt,
+                receiptUrl: info.receiptUrl || undefined,
                 closingDate: selectedTender.closing_date,
                 department: selectedTender.department,
                 processUrl: selectedTender.process_url,
                 contractType: selectedTender.contract_type
-              }, company.nit);
-              setApplicationsHistory(getApplicationsHistory(company.nit));
+              }, company.nit, accountId);
+              setApplicationsHistory(getApplicationsHistory(company.nit, accountId));
             }
           }}
         />
@@ -2116,34 +2119,13 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         isOpen={isAuthModalOpen}
         onClose={() => setIsAuthModalOpen(false)}
         initialTab={authInitialTab}
-        onSuccess={(user, isNewUser) => {
-          setUserSession({ email: user.email, companyName: user.companyName });
-          if (user.companyName || user.nit) {
-            setCompany(prev => {
-              const updated = {
-                ...prev,
-                name: user.companyName || prev.name,
-                nit: user.nit || prev.nit
-              };
-              storeCompanyProfile(updated);
-              return updated;
-            });
-            setFormCompany(prev => ({
-              ...prev,
-              name: user.companyName || prev.name,
-              nit: user.nit || prev.nit
-            }));
-          }
-          setIsAuthModalOpen(false);
-          if (isNewUser) {
-            setIsOnboardingOpen(true);
-          }
-        }}
+        onSuccess={onAuthenticated}
       />
 
       {/* ASISTENTE ONBOARDING RUP CON CARGA DE PDF */}
       <OnboardingWizard
         isOpen={isOnboardingOpen}
+          accountId={accountId}
         onClose={() => setIsOnboardingOpen(false)}
         initialCompanyName={company.name}
         initialNit={company.nit}
@@ -2182,12 +2164,19 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
 
       {/* MODAL HISTORIAL DE POSTULACIONES Y SEGUIMIENTO EN TIEMPO REAL */}
       <ApplicationsHistoryModal
+        accountId={accountId}
+        key={JSON.stringify([company.nit, userSession?.email ?? company.email])}
         isOpen={isHistoryModalOpen}
         onClose={() => setIsHistoryModalOpen(false)}
         applications={applicationsHistory}
-        onApplicationsChange={(updated) => setApplicationsHistory(updated)}
+        onApplicationsChange={setApplicationsHistory}
+        onOpenContract={application => {
+          setIsHistoryModalOpen(false);
+          setContractsView({ application });
+        }}
         companyNit={company.nit}
         companyName={company.name}
+        userEmail={userSession?.email || company.email}
       />
 
       {/* MODAL SIMULADOR Y ESTRUCTURADOR AVANZADO DE CONSORCIOS (PLAN ENTERPRISE) */}
@@ -2201,13 +2190,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         />
       )}
 
-      {/* BÓVEDA DOCUMENTAL PERMANENTE DE LA EMPRESA */}
-      <CompanyVaultModal
-        isOpen={isCompanyVaultOpen}
-        onClose={() => setIsCompanyVaultOpen(false)}
-        company={company as any}
-        onVaultUpdated={(updated) => setVaultDocs(updated)}
-      />
 
       {/* MODAL INTELIGENCIA DE MERCADO & COMPETENCIA (SECOP II DATA) */}
       <MarketIntelligenceModal

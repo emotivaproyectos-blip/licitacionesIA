@@ -32,37 +32,50 @@ import {
 import { 
   VaultCategory, 
   VaultDocument, 
+  VaultDocumentKind,
+  VAULT_DOCUMENT_TYPES,
   VAULT_CATEGORIES, 
   loadCompanyVault, 
-  saveCompanyVault, 
   addDocumentToVault, 
   removeDocumentFromVault,
   clearCompanyVault,
-  calculateDocExpiryStatus
 } from '../services/companyVaultService';
 import { CompanyData, triggerFileDownload } from '../services/dossierGenerator';
+import { DocumentReadinessChecklist } from './DocumentReadinessChecklist';
+import type { TenderData } from '../services/dossierGenerator';
 
 interface CompanyVaultModalProps {
   isOpen: boolean;
+  accountId?: string;
   onClose: () => void;
   company: CompanyData;
+  tender?: TenderData;
+  initialView?: 'checklist' | 'documents';
+  onSecopAccountChange: (hasAccount: boolean) => void;
   onVaultUpdated?: (docs: VaultDocument[]) => void;
 }
 
 export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
   isOpen,
+  accountId,
   onClose,
   company,
+  tender,
+  initialView = 'checklist',
+  onSecopAccountChange,
   onVaultUpdated
 }) => {
   const [docs, setDocs] = useState<VaultDocument[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<VaultCategory | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedDocId, setSelectedDocId] = useState<string>('');
+  const [view, setView] = useState<'checklist' | 'documents'>('checklist');
   
   // Estado para modal de subida de nuevo documento
   const [isUploading, setIsUploading] = useState(false);
   const [uploadCategory, setUploadCategory] = useState<VaultCategory>('juridicos');
+  const [uploadKind, setUploadKind] = useState<VaultDocumentKind | ''>('');
+  const [uploadError, setUploadError] = useState('');
   const [uploadName, setUploadName] = useState('');
   const [uploadIssuedDate, setUploadIssuedDate] = useState('');
   const [uploadExpiryDate, setUploadExpiryDate] = useState('');
@@ -73,15 +86,16 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
   // Cargar documentos de la empresa al abrir
   useEffect(() => {
     if (isOpen) {
-      const loaded = loadCompanyVault(company.nit, company.name);
+      const loaded = loadCompanyVault(company.nit, accountId);
       setDocs(loaded);
+      setView(initialView);
       if (loaded.length > 0) {
         setSelectedDocId(loaded[0].id);
       } else {
         setSelectedDocId('');
       }
     }
-  }, [isOpen, company.nit, company.name]);
+  }, [isOpen, company.nit, accountId, initialView]);
 
   if (!isOpen) return null;
 
@@ -100,25 +114,27 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
   const validDocs = docs.filter(d => d.status === 'valid').length;
   const expiringDocs = docs.filter(d => d.status === 'expiring_soon').length;
   const expiredDocs = docs.filter(d => d.status === 'expired').length;
-  const healthScore = totalDocs > 0 ? Math.round(((validDocs + expiringDocs * 0.5) / totalDocs) * 100) : 0;
 
   // Manejar subida de archivo real
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
       const file = e.target.files[0];
       setSelectedFile(file);
+      setFileBase64(undefined);
+      setUploadError('');
       if (!uploadName.trim()) {
         setUploadName(file.name.replace(/\.[^/.]+$/, '').replace(/_/g, ' '));
       }
       // Si el archivo es menor o igual a 15MB, guardar DataURL para descarga/previsualización real
       if (file.size <= 15 * 1024 * 1024) {
         const reader = new FileReader();
-        reader.onload = (ev) => {
-          setFileBase64(ev.target?.result as string);
+        reader.onload = () => {
+          if (e.target.files?.[0] === file) setFileBase64(String(reader.result));
         };
+        reader.onerror = () => setUploadError('No pudimos leer el archivo. Vuelve a seleccionarlo.');
         reader.readAsDataURL(file);
       } else {
-        setFileBase64(undefined);
+        setUploadError('El archivo supera el límite de 15 MB.');
       }
     }
   };
@@ -126,40 +142,53 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
   const handleSaveNewDocument = (e: React.FormEvent) => {
     e.preventDefault();
     if (!uploadName.trim()) return;
+    if (uploadKind && !fileBase64) {
+      setUploadError('Selecciona el archivo del soporte para completar este punto.');
+      return;
+    }
+    if (selectedFile && !fileBase64) return;
 
-    const newDoc = addDocumentToVault(company.nit, {
-      category: uploadCategory,
-      name: uploadName.trim(),
-      filename: selectedFile ? selectedFile.name : `${uploadName.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
-      fileType: selectedFile ? selectedFile.type : 'application/pdf',
-      sizeBytes: selectedFile ? selectedFile.size : 500 * 1024,
-      issuedDate: uploadIssuedDate || undefined,
-      expiryDate: uploadExpiryDate || undefined,
-      matchKeywords: [uploadName.toLowerCase(), uploadCategory],
-      description: uploadNotes || `Documento cargado en Bóveda Empresarial (${uploadCategory})`,
-      legalBasis: 'Acreditación Documental Empresarial',
-      fileDataUrl: fileBase64
-    });
+    try {
+      const newDoc = addDocumentToVault(company.nit, {
+        category: uploadCategory,
+        documentKind: uploadKind || undefined,
+        name: uploadName.trim(),
+        filename: selectedFile ? selectedFile.name : `${uploadName.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
+        fileType: selectedFile ? selectedFile.type : 'application/pdf',
+        sizeBytes: selectedFile ? selectedFile.size : 500 * 1024,
+        issuedDate: uploadIssuedDate || undefined,
+        expiryDate: uploadExpiryDate || undefined,
+        matchKeywords: [uploadName.toLowerCase()],
+        description: uploadNotes || `Documento cargado en Bóveda Empresarial (${uploadCategory})`,
+        legalBasis: 'Acreditación Documental Empresarial',
+        fileDataUrl: fileBase64,
+      }, accountId);
+      const updated = [newDoc, ...docs];
+      setDocs(updated);
+      setSelectedDocId(newDoc.id);
+      setIsUploading(false);
+      onVaultUpdated?.(updated);
+    } catch {
+      setUploadError('El navegador no pudo guardar el documento. Revisa el espacio disponible o intenta con un archivo más pequeño.');
+    }
+  };
 
-    const updated = [newDoc, ...docs];
-    setDocs(updated);
-    setSelectedDocId(newDoc.id);
-    setIsUploading(false);
+  const openUpload = (kind?: VaultDocumentKind) => {
+    setUploadKind(kind ?? '');
+    setUploadName(kind ? VAULT_DOCUMENT_TYPES[kind].label : '');
+    if (kind) setUploadCategory(VAULT_DOCUMENT_TYPES[kind].category);
     setSelectedFile(null);
     setFileBase64(undefined);
-    setUploadName('');
+    setUploadError('');
     setUploadIssuedDate('');
     setUploadExpiryDate('');
     setUploadNotes('');
-
-    if (onVaultUpdated) {
-      onVaultUpdated(updated);
-    }
+    setIsUploading(true);
   };
 
   const handleDeleteDoc = (docId: string) => {
     if (confirm('¿Deseas eliminar este documento de la Bóveda Empresarial?')) {
-      const updated = removeDocumentFromVault(company.nit, docId);
+      const updated = removeDocumentFromVault(company.nit, docId, accountId);
       setDocs(updated);
       if (selectedDocId === docId) {
         setSelectedDocId(updated.length > 0 ? updated[0].id : '');
@@ -172,7 +201,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
 
   const handleClearVault = () => {
     if (confirm('¿Estás seguro de que deseas eliminar TODOS los documentos de la Bóveda Empresarial? Esta acción es irreversible.')) {
-      clearCompanyVault(company.nit);
+      clearCompanyVault(company.nit, accountId);
       setDocs([]);
       setSelectedDocId('');
       if (onVaultUpdated) {
@@ -218,7 +247,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
         ========================================================================== */}
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/80 dark:bg-slate-900/60 flex-wrap gap-3">
           <div className="flex items-center gap-3">
-            <div className="h-10 w-10 rounded-2xl bg-indigo-600 text-white flex items-center justify-center font-bold shadow-xs">
+            <div className="h-10 w-10 rounded-2xl bg-[#0B5FFF] text-white flex items-center justify-center font-bold shadow-xs">
               <Folder className="w-5 h-5" />
             </div>
             <div>
@@ -226,18 +255,18 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 <h2 className="text-base font-bold text-slate-900 dark:text-white">
                   Bóveda Documental Empresarial
                 </h2>
-                <span className="px-2.5 py-0.5 text-[10px] font-bold rounded-md bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3 text-indigo-600" />
+                <span className="px-2.5 py-0.5 text-[10px] font-bold rounded-md bg-[#EDF4FF] text-[#0B5FFF] dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800 flex items-center gap-1">
+                  <ShieldCheck className="w-3 h-3 text-[#0B5FFF]" />
                   <span>Carga Única • Reutilización Permanente</span>
                 </span>
                 <span className={`px-2.5 py-0.5 text-[10px] font-bold rounded-md border ${
                   totalDocs === 0
                     ? 'bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
-                    : healthScore >= 90 
+                    : expiredDocs === 0
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300'
                     : 'bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300'
                 }`}>
-                  {totalDocs === 0 ? '0 Documentos • Bóveda Limpia' : `Salud Documental: ${healthScore}% (${validDocs} Vigentes)`}
+                  {totalDocs} soportes · {validDocs + expiringDocs} vigentes
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -259,15 +288,16 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
             )}
 
             <button
-              onClick={() => setIsUploading(true)}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xs transition-all hover:scale-105"
+              onClick={() => openUpload()}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B5FFF] hover:bg-[#084BD6] text-white font-bold text-xs shadow-xs transition-all hover:scale-105"
             >
               <Plus className="w-4 h-4" />
-              <span>Cargar Documento </span>
+              <span>Cargar Documento</span>
             </button>
 
             <button
               onClick={onClose}
+              aria-label="Cerrar bóveda"
               className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
             >
               <X className="w-5 h-5" />
@@ -275,10 +305,27 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
           </div>
         </div>
 
+        <nav aria-label="Secciones de la bóveda" className="flex gap-2 border-b border-slate-200 px-4 py-2 dark:border-slate-800">
+          <button type="button" aria-pressed={view === 'checklist'} onClick={() => setView('checklist')}
+            className="rounded-lg px-3 py-2 text-sm font-semibold aria-pressed:bg-blue-100 aria-pressed:text-blue-800 dark:aria-pressed:bg-blue-950 dark:aria-pressed:text-blue-200">
+            Checklist de 7 puntos
+          </button>
+          <button type="button" aria-pressed={view === 'documents'} onClick={() => setView('documents')}
+            className="rounded-lg px-3 py-2 text-sm font-semibold aria-pressed:bg-blue-100 aria-pressed:text-blue-800 dark:aria-pressed:bg-blue-950 dark:aria-pressed:text-blue-200">
+            Archivos de la bóveda
+          </button>
+        </nav>
+        {view === 'checklist' ? (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <DocumentReadinessChecklist documents={docs} tender={tender} naturalPerson={company.proponent_type === 'natural' || company.proponent_type === 'persona_natural'}
+              secopAccount={company.has_secop_account} onAccountChange={onSecopAccountChange} onUpload={openUpload}
+              onView={id => { setSelectedDocId(id); setSelectedCategory('all'); setSearchQuery(''); setView('documents'); }} />
+          </div>
+        ) : <>
         {/* BARRA EXPLICATIVA DE AUTOMATIZACIÓN DE POSTULACIONES */}
-        <div className="bg-gradient-to-r from-indigo-50 via-blue-50 to-slate-50 dark:from-indigo-950/40 dark:via-blue-950/30 dark:to-slate-900/60 px-6 py-2.5 border-b border-indigo-100 dark:border-indigo-900/40 flex items-center justify-between text-xs flex-wrap gap-2">
-          <div className="flex items-center gap-2 text-indigo-950 dark:text-indigo-200 font-medium">
-            <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400 flex-shrink-0" />
+        <div className="bg-gradient-to-r from-blue-50/80 via-sky-50/50 to-slate-50 dark:from-blue-950/40 dark:via-sky-950/30 dark:to-slate-900/60 px-6 py-2.5 border-b border-blue-100 dark:border-blue-900/40 flex items-center justify-between text-xs flex-wrap gap-2">
+          <div className="flex items-center gap-2 text-slate-800 dark:text-blue-200 font-medium">
+            <Sparkles className="w-4 h-4 text-[#0B5FFF] dark:text-blue-400 flex-shrink-0" />
             <span>El Agente de IA inspecciona esta Bóveda en cada licitación para vincular automáticamente tus documentos habilitantes sin volver a subirlos.</span>
           </div>
 
@@ -306,7 +353,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 placeholder="Buscar documento en la bóveda..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                className="w-full pl-8 pr-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+                className="w-full pl-8 pr-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-hidden focus:ring-2 focus:ring-[#0B5FFF]/40 focus:border-[#0B5FFF]"
               />
             </div>
 
@@ -316,7 +363,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 onClick={() => setSelectedCategory('all')}
                 className={`w-full p-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-between ${
                   selectedCategory === 'all'
-                    ? 'bg-indigo-600 text-white shadow-xs'
+                    ? 'bg-[#0B5FFF] text-white shadow-xs'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
                 }`}
               >
@@ -338,7 +385,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                     onClick={() => setSelectedCategory(cat.id)}
                     className={`w-full p-2.5 rounded-xl text-xs font-semibold transition-all flex items-center justify-between ${
                       isSelected
-                        ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800 shadow-xs'
+                        ? 'bg-white dark:bg-slate-900 text-[#0B5FFF] dark:text-blue-400 border border-blue-200 dark:border-blue-800 shadow-xs'
                         : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/50 dark:hover:bg-slate-800/60'
                     }`}
                   >
@@ -379,7 +426,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                     onClick={() => setSelectedDocId(doc.id)}
                     className={`w-full text-left p-3 rounded-2xl border transition-all flex items-start justify-between gap-2.5 ${
                       isSelected
-                        ? 'bg-white dark:bg-slate-900 border-indigo-600 dark:border-indigo-500 shadow-sm ring-2 ring-indigo-500/20'
+                        ? 'bg-white dark:bg-slate-900 border-[#0B5FFF] dark:border-blue-500 shadow-sm ring-2 ring-[#0B5FFF]/20'
                         : 'bg-white/70 dark:bg-slate-950/60 border-slate-200/80 dark:border-slate-800 hover:bg-white dark:hover:bg-slate-900'
                     }`}
                   >
@@ -410,12 +457,12 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                   <p>No hay documentos en esta carpeta.</p>
                   <button
                     onClick={() => {
+                      openUpload();
                       if (selectedCategory !== 'all') {
                         setUploadCategory(selectedCategory);
                       }
-                      setIsUploading(true);
                     }}
-                    className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline inline-block"
+                    className="text-[11px] font-semibold text-[#0B5FFF] dark:text-blue-400 hover:underline inline-block"
                   >
                     + Cargar documento aquí
                   </button>
@@ -436,7 +483,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 <div className="flex items-start justify-between gap-4 flex-wrap pb-4 border-b border-slate-100 dark:border-slate-800">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="px-2.5 py-0.5 rounded-md text-[10px] font-bold uppercase bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                      <span className="px-2.5 py-0.5 rounded-md text-[10px] font-bold uppercase bg-[#EDF4FF] text-[#0B5FFF] dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
                         {activeDoc.category}
                       </span>
                       {activeDoc.subcategory && (
@@ -466,7 +513,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => handleDownloadDoc(activeDoc)}
-                      className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xs transition-colors"
+                      className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B5FFF] hover:bg-[#084BD6] text-white font-bold text-xs shadow-xs transition-colors"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>Descargar Copia</span>
@@ -509,7 +556,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 {/* DESCRIPCIÓN Y FUNDAMENTO LEGAL */}
                 <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
                   <div className="flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    <AlertCircle className="w-4 h-4 text-[#0B5FFF] dark:text-blue-400" />
                     <span className="font-bold uppercase tracking-wider text-slate-900 dark:text-white text-[11px]">
                       Propósito y Validez Contractual
                     </span>
@@ -523,19 +570,19 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 </div>
 
                 {/* MOTOR DE AUTOVINCULACIÓN IA */}
-                <div className="p-4 rounded-2xl bg-gradient-to-r from-indigo-50/70 to-blue-50/70 dark:from-indigo-950/30 dark:to-slate-900/60 border border-indigo-200 dark:border-indigo-800/80 space-y-2 text-xs">
+                <div className="p-4 rounded-2xl bg-gradient-to-r from-blue-50/80 to-sky-50/60 dark:from-blue-950/30 dark:to-slate-900/60 border border-blue-200 dark:border-blue-800/80 space-y-2 text-xs">
                   <div className="flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                    <span className="font-bold text-indigo-950 dark:text-indigo-200 text-[11px]">
+                    <Sparkles className="w-4 h-4 text-[#0B5FFF] dark:text-blue-400" />
+                    <span className="font-bold text-[#0B1739] dark:text-blue-200 text-[11px]">
                       Autovinculación con Procesos SECOP
                     </span>
                   </div>
-                  <p className="text-indigo-900 dark:text-indigo-300 leading-relaxed text-[11.5px]">
+                  <p className="text-slate-700 dark:text-blue-300 leading-relaxed text-[11.5px]">
                     Este archivo está configurado para emparejarse automáticamente cuando cualquier pliego de SECOP I o SECOP II solicite requisitos coincidentes con:
                   </p>
                   <div className="flex items-center gap-1.5 flex-wrap pt-1">
                     {activeDoc.matchKeywords.map(kw => (
-                      <span key={kw} className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 font-mono text-[10.5px] border border-indigo-200 dark:border-indigo-800">
+                      <span key={kw} className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 text-[#0B5FFF] dark:text-blue-300 font-mono text-[10.5px] border border-blue-200 dark:border-blue-800">
                         #{kw}
                       </span>
                     ))}
@@ -544,7 +591,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
 
                 {/* SIMULACIÓN DE CONTENIDO DEL ARCHIVO */}
                 <div className="p-8 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-3">
-                  <div className="w-12 h-12 rounded-2xl bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto">
+                  <div className="w-12 h-12 rounded-2xl bg-[#EDF4FF] dark:bg-blue-950/60 text-[#0B5FFF] dark:text-blue-400 flex items-center justify-center mx-auto">
                     <FileText className="w-6 h-6" />
                   </div>
                   <div className="space-y-0.5 max-w-sm mx-auto">
@@ -560,7 +607,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
               </div>
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-4">
-                <div className="w-16 h-16 rounded-3xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shadow-xs">
+                <div className="w-16 h-16 rounded-3xl bg-[#EDF4FF] dark:bg-blue-950/50 text-[#0B5FFF] dark:text-blue-400 flex items-center justify-center shadow-xs">
                   <FolderPlus className="w-8 h-8" />
                 </div>
                 <div className="max-w-md space-y-1.5">
@@ -572,13 +619,11 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                   </p>
                 </div>
                 <button
-                  onClick={() => setIsUploading(true)}
-                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all hover:scale-105"
+                  onClick={() => openUpload()}
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#0B5FFF] hover:bg-[#084BD6] text-white font-bold text-xs shadow-md transition-all hover:scale-105"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>Cargar Mi Primer Documento 
-          
-                  </span>
+                  <span>Cargar Mi Primer Documento</span>
                 </button>
               </div>
             )}
@@ -586,6 +631,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
 
         </div>
 
+        </>}
       </div>
 
       {/* =========================================================================
@@ -596,7 +642,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 max-w-lg w-full space-y-4 shadow-2xl">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 rounded-xl bg-indigo-100 dark:bg-indigo-950 text-indigo-600">
+                <div className="p-2 rounded-xl bg-[#EDF4FF] dark:bg-blue-950 text-[#0B5FFF]">
                   <UploadCloud className="w-5 h-5" />
                 </div>
                 <div>
@@ -617,12 +663,27 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
             </div>
 
             <form onSubmit={handleSaveNewDocument} className="space-y-3 text-xs">
+              <label className="block font-bold text-slate-700 dark:text-slate-300">
+                Tipo de soporte
+                <select value={uploadKind} onChange={event => {
+                  const kind = event.currentTarget.value as VaultDocumentKind | '';
+                  setUploadKind(kind);
+                  if (kind) {
+                    setUploadCategory(VAULT_DOCUMENT_TYPES[kind].category);
+                    setUploadName(VAULT_DOCUMENT_TYPES[kind].label);
+                  }
+                }} className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950">
+                  <option value="">Otro documento</option>
+                  {Object.entries(VAULT_DOCUMENT_TYPES).map(([kind, info]) => <option key={kind} value={kind}>{info.label}</option>)}
+                </select>
+              </label>
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
                   Carpeta de Destino
                 </label>
                 <select
                   value={uploadCategory}
+                  disabled={Boolean(uploadKind)}
                   onChange={e => setUploadCategory(e.target.value as VaultCategory)}
                   className="w-full p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-900 dark:text-white"
                 >
@@ -678,8 +739,8 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Seleccionar Archivo (PDF, Word o ZIP)
                 </label>
-                <label className="p-4 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl flex flex-col items-center justify-center cursor-pointer hover:border-indigo-500 transition-colors bg-slate-50/50 dark:bg-slate-950">
-                  <UploadCloud className="w-6 h-6 text-indigo-600 mb-1" />
+                <label className="p-4 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl flex flex-col items-center justify-center cursor-pointer hover:border-[#0B5FFF] transition-colors bg-slate-50/50 dark:bg-slate-950">
+                  <UploadCloud className="w-6 h-6 text-[#0B5FFF] mb-1" />
                   <span className="font-semibold text-slate-700 dark:text-slate-300 text-xs">
                     {selectedFile ? selectedFile.name : 'Haz clic para seleccionar el archivo de tu equipo'}
                   </span>
@@ -701,6 +762,7 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 />
               </div>
 
+              {uploadError && <p role="alert" className="text-rose-700 dark:text-rose-300">{uploadError}</p>}
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                 <button
                   type="button"
@@ -711,8 +773,8 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={!uploadName.trim()}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors"
+                  disabled={!uploadName.trim() || (Boolean(uploadKind || selectedFile) && !fileBase64)}
+                  className="px-5 py-2 bg-[#0B5FFF] hover:bg-[#084BD6] text-white font-bold text-xs rounded-xl shadow-xs transition-colors"
                 >
                   Guardar en Bóveda
                 </button>

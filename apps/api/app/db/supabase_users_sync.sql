@@ -1,7 +1,9 @@
+BEGIN;
+
 -- =============================================================================
 -- SINCRONIZACIÓN AUTOMÁTICA DE USUARIOS EN SUPABASE (auth.users -> public.users)
 -- =============================================================================
--- Script corregido y probado para Supabase SQL Editor.
+-- Instalación y actualización transaccional para Supabase.
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -42,268 +44,214 @@ CREATE TABLE IF NOT EXISTS public.users (
 CREATE INDEX IF NOT EXISTS idx_users_auth_id ON public.users(auth_user_id);
 CREATE INDEX IF NOT EXISTS idx_users_org ON public.users(organization_id);
 
--- 3. FUNCIÓN: handle_new_user()
-CREATE OR REPLACE FUNCTION public.handle_new_user()
-RETURNS TRIGGER 
-LANGUAGE plpgsql 
-SECURITY DEFINER
-SET search_path = public, auth
-AS $$
+-- La afiliación la decide el servidor. El NIT declarado solo se usa al crear
+-- un espacio nuevo y jamás para localizar una organización existente.
+CREATE SCHEMA IF NOT EXISTS licitia_private;
+REVOKE ALL ON SCHEMA licitia_private FROM PUBLIC, anon, authenticated;
+GRANT USAGE ON SCHEMA licitia_private TO authenticated;
+
+LOCK TABLE auth.users IN SHARE ROW EXCLUSIVE MODE;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS membership_verified_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS licitia_private.organization_memberships_to_review (
+    profile_id uuid PRIMARY KEY,
+    previous_organization_id uuid NOT NULL,
+    previous_role text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON licitia_private.organization_memberships_to_review FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION licitia_private.create_organization(
+    account_email text, metadata jsonb, use_declared_nit boolean
+)
+RETURNS uuid LANGUAGE plpgsql SET search_path = '' AS $$
 DECLARE
-    v_org_id UUID;
-    v_nit VARCHAR(20);
-    v_company_name VARCHAR(255);
-    v_first_name VARCHAR(100);
-    v_last_name VARCHAR(100);
-    v_user_email VARCHAR(255);
-    v_user_role VARCHAR(50);
+    new_id uuid := gen_random_uuid();
+    declared_nit text := btrim(metadata ->> 'nit');
+    company_name text := left(coalesce(
+        nullif(btrim(metadata ->> 'company_name'), ''),
+        nullif(btrim(metadata ->> 'full_name'), ''),
+        nullif(btrim(metadata ->> 'name'), ''),
+        split_part(account_email, '@', 1)
+    ), 255);
 BEGIN
-    v_user_email := COALESCE(NEW.email, 'usuario@licitia.co');
-    
-    v_company_name := COALESCE(
-        NULLIF(TRIM(NEW.raw_user_meta_data->>'company_name'), ''),
-        NULLIF(TRIM(NEW.raw_user_meta_data->>'full_name'), ''),
-        NULLIF(TRIM(NEW.raw_user_meta_data->>'name'), ''),
-        INITCAP(REPLACE(split_part(v_user_email, '@', 1), '.', ' ')) || ' S.A.S.'
-    );
-    
-    v_nit := COALESCE(
-        NULLIF(TRIM(NEW.raw_user_meta_data->>'nit'), ''),
-        'NIT-' || UPPER(SUBSTRING(NEW.id::text, 1, 8))
-    );
-    
-    v_first_name := COALESCE(
-        NULLIF(TRIM(NEW.raw_user_meta_data->>'first_name'), ''),
-        NULLIF(TRIM(split_part(COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.raw_user_meta_data->>'name', ''), ' ', 1)), ''),
-        INITCAP(split_part(v_user_email, '@', 1)),
-        'Usuario'
-    );
-    
-    v_last_name := COALESCE(
-        NULLIF(TRIM(NEW.raw_user_meta_data->>'last_name'), ''),
-        NULLIF(TRIM(SUBSTRING(COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.raw_user_meta_data->>'name', '') FROM ' .*')), ''),
-        ''
-    );
-
-    v_user_role := COALESCE(NULLIF(TRIM(NEW.raw_user_meta_data->>'role'), ''), 'owner');
-
-    -- 3.1 Buscar o crear organización
-    SELECT id INTO v_org_id 
-    FROM public.organizations 
-    WHERE nit = v_nit OR email = v_user_email
-    LIMIT 1;
-
-    IF v_org_id IS NULL THEN
-        INSERT INTO public.organizations (
-            nit,
-            name,
-            email,
-            is_active
-        ) VALUES (
-            v_nit,
-            v_company_name,
-            v_user_email,
-            TRUE
-        )
-        ON CONFLICT (nit) DO UPDATE SET updated_at = NOW()
-        RETURNING id INTO v_org_id;
+    IF use_declared_nit AND declared_nit ~ '^[0-9][0-9.-]{3,19}$' THEN
+        INSERT INTO public.organizations (id, nit, name, email)
+        VALUES (new_id, declared_nit, company_name, account_email)
+        ON CONFLICT (nit) DO NOTHING;
+        IF FOUND THEN
+            RETURN new_id;
+        END IF;
     END IF;
 
-    -- 3.2 Insertar o actualizar usuario
-    IF EXISTS (SELECT 1 FROM public.users WHERE auth_user_id = NEW.id) THEN
-        UPDATE public.users SET
-            email = v_user_email,
-            first_name = CASE WHEN v_first_name <> '' AND v_first_name <> 'Usuario' THEN v_first_name ELSE public.users.first_name END,
-            last_name = CASE WHEN v_last_name <> '' THEN v_last_name ELSE public.users.last_name END,
-            organization_id = v_org_id,
-            updated_at = NOW()
-        WHERE auth_user_id = NEW.id;
-    ELSIF EXISTS (SELECT 1 FROM public.users WHERE email = v_user_email) THEN
-        UPDATE public.users SET
-            auth_user_id = NEW.id,
-            organization_id = v_org_id,
-            first_name = CASE WHEN v_first_name <> '' AND v_first_name <> 'Usuario' THEN v_first_name ELSE public.users.first_name END,
-            last_name = CASE WHEN v_last_name <> '' THEN v_last_name ELSE public.users.last_name END,
-            updated_at = NOW()
-        WHERE email = v_user_email;
-    ELSE
-        INSERT INTO public.users (
-            auth_user_id,
-            organization_id,
-            first_name,
-            last_name,
-            email,
-            role,
-            updated_at
-        ) VALUES (
-            NEW.id,
-            v_org_id,
-            v_first_name,
-            v_last_name,
-            v_user_email,
-            v_user_role,
-            NOW()
+    INSERT INTO public.organizations (id, nit, name, email)
+    VALUES (new_id, 'LC-' || left(replace(new_id::text, '-', ''), 17), company_name, account_email);
+    RETURN new_id;
+END;
+$$;
+REVOKE ALL ON FUNCTION licitia_private.create_organization(text, jsonb, boolean)
+    FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION licitia_private.sync_account(account_id uuid, email text, metadata jsonb)
+RETURNS void LANGUAGE plpgsql SET search_path = '' AS $$
+DECLARE
+    contact_email text := coalesce(nullif(left(btrim(email), 255), ''), account_id::text || '@account.licitia.invalid');
+    profile_email text := contact_email;
+    org_id uuid;
+BEGIN
+    -- Una fila heredada con el mismo correo nunca se reutiliza como identidad.
+    IF EXISTS (
+        SELECT 1 FROM public.users AS profile
+        WHERE lower(profile.email) = lower(contact_email) AND profile.auth_user_id IS DISTINCT FROM account_id
+    ) THEN
+        profile_email := account_id::text || '@account.licitia.invalid';
+    END IF;
+
+    UPDATE public.users AS profile
+    SET email = profile_email, updated_at = now()
+    WHERE profile.auth_user_id = account_id;
+
+    IF NOT FOUND THEN
+        org_id := licitia_private.create_organization(contact_email, metadata, true);
+        INSERT INTO public.users (auth_user_id, organization_id, first_name, last_name, email, role, membership_verified_at)
+        VALUES (
+            account_id, org_id,
+            left(coalesce(nullif(btrim(metadata ->> 'first_name'), ''), nullif(split_part(btrim(metadata ->> 'full_name'), ' ', 1), ''), 'Usuario'), 100),
+            left(coalesce(nullif(btrim(metadata ->> 'last_name'), ''), ''), 100),
+            profile_email, 'owner', now()
         );
     END IF;
+END;
+$$;
+REVOKE ALL ON FUNCTION licitia_private.sync_account(uuid, text, jsonb) FROM PUBLIC, anon, authenticated;
 
+CREATE OR REPLACE FUNCTION licitia_private.handle_new_user()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+BEGIN
+    PERFORM licitia_private.sync_account(NEW.id, NEW.email, NEW.raw_user_meta_data);
     RETURN NEW;
 END;
 $$;
+REVOKE ALL ON FUNCTION licitia_private.handle_new_user() FROM PUBLIC, anon, authenticated;
 
--- 4. TRIGGER EN auth.users
-DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
-
-CREATE TRIGGER on_auth_user_created
-    AFTER INSERT OR UPDATE OF email, raw_user_meta_data ON auth.users
-    FOR EACH ROW
-    EXECUTE FUNCTION public.handle_new_user();
-
--- 5. POLÍTICAS DE SEGURIDAD (RLS)
-ALTER TABLE public.organizations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
-
--- Políticas para public.users
-DROP POLICY IF EXISTS "Users can read own profile and org members" ON public.users;
-CREATE POLICY "Users can read own profile and org members" ON public.users
-    FOR SELECT USING (
-        auth.uid() = auth_user_id OR
-        organization_id IN (
-            SELECT u.organization_id FROM public.users u WHERE u.auth_user_id = auth.uid()
-        )
-    );
-
-DROP POLICY IF EXISTS "Users can update own profile" ON public.users;
-CREATE POLICY "Users can update own profile" ON public.users
-    FOR UPDATE USING (
-        auth.uid() = auth_user_id
-    ) WITH CHECK (
-        auth.uid() = auth_user_id
-    );
-
-DROP POLICY IF EXISTS "Users can insert own profile" ON public.users;
-CREATE POLICY "Users can insert own profile" ON public.users
-    FOR INSERT WITH CHECK (
-        auth.uid() = auth_user_id
-    );
-
--- Políticas para public.organizations
-DROP POLICY IF EXISTS "Users can view their organization" ON public.organizations;
-CREATE POLICY "Users can view their organization" ON public.organizations
-    FOR SELECT USING (
-        id IN (
-            SELECT u.organization_id FROM public.users u WHERE u.auth_user_id = auth.uid()
-        )
-    );
-
-DROP POLICY IF EXISTS "Users can update their organization" ON public.organizations;
-CREATE POLICY "Users can update their organization" ON public.organizations
-    FOR UPDATE USING (
-        id IN (
-            SELECT u.organization_id FROM public.users u WHERE u.auth_user_id = auth.uid()
-        )
-    );
-
-DROP POLICY IF EXISTS "Authenticated users can create organizations" ON public.organizations;
-CREATE POLICY "Authenticated users can create organizations" ON public.organizations
-    FOR INSERT WITH CHECK (
-        auth.role() = 'authenticated'
-    );
-
--- 6. SINCRONIZACIÓN RETROACTIVA (BACKFILL DE USUARIOS EXISTENTES)
+-- El esquema anterior permitía cambiar el contacto de la organización y el
+-- rol, por lo que ni siquiera una coincidencia de correo prueba el vínculo.
+-- El administrador puede revisar la tabla privada y reasignar el perfil a la
+-- organización original con un rol confirmado y membership_verified_at.
+-- Los datos de la organización anterior permanecen en su espacio original.
 DO $$
 DECLARE
-    r RECORD;
-    v_org_id UUID;
-    v_nit VARCHAR(20);
-    v_company_name VARCHAR(255);
-    v_first_name VARCHAR(100);
-    v_last_name VARCHAR(100);
+    member record;
+    account record;
+    org_id uuid;
 BEGIN
-    FOR r IN SELECT * FROM auth.users LOOP
-        v_company_name := COALESCE(
-            NULLIF(TRIM(r.raw_user_meta_data->>'company_name'), ''),
-            NULLIF(TRIM(r.raw_user_meta_data->>'full_name'), ''),
-            NULLIF(TRIM(r.raw_user_meta_data->>'name'), ''),
-            INITCAP(REPLACE(split_part(r.email, '@', 1), '.', ' ')) || ' S.A.S.'
-        );
-        
-        v_nit := COALESCE(
-            NULLIF(TRIM(r.raw_user_meta_data->>'nit'), ''),
-            'NIT-' || UPPER(SUBSTRING(r.id::text, 1, 8))
-        );
-        
-        v_first_name := COALESCE(
-            NULLIF(TRIM(r.raw_user_meta_data->>'first_name'), ''),
-            NULLIF(TRIM(split_part(COALESCE(r.raw_user_meta_data->>'full_name', r.raw_user_meta_data->>'name', ''), ' ', 1)), ''),
-            INITCAP(split_part(r.email, '@', 1)),
-            'Usuario'
-        );
-        
-        v_last_name := COALESCE(
-            NULLIF(TRIM(r.raw_user_meta_data->>'last_name'), ''),
-            NULLIF(TRIM(SUBSTRING(COALESCE(r.raw_user_meta_data->>'full_name', r.raw_user_meta_data->>'name', '') FROM ' .*')), ''),
-            ''
-        );
+    FOR member IN
+        SELECT p.id, p.organization_id, p.role, a.id AS account_id, a.email, a.raw_user_meta_data
+        FROM public.users AS p JOIN auth.users AS a ON a.id = p.auth_user_id
+        WHERE p.membership_verified_at IS NULL AND p.deleted_at IS NULL
+    LOOP
+        INSERT INTO licitia_private.organization_memberships_to_review (profile_id, previous_organization_id, previous_role)
+        VALUES (member.id, member.organization_id, member.role)
+        ON CONFLICT (profile_id) DO NOTHING;
 
-        -- Buscar o crear organización
-        SELECT id INTO v_org_id 
-        FROM public.organizations 
-        WHERE nit = v_nit OR email = r.email 
-        LIMIT 1;
+        org_id := licitia_private.create_organization(
+            coalesce(nullif(left(btrim(member.email), 255), ''), member.account_id::text || '@account.licitia.invalid'),
+            member.raw_user_meta_data, false
+        );
+        UPDATE public.users
+        SET organization_id = org_id, role = 'owner', membership_verified_at = now(), updated_at = now()
+        WHERE id = member.id;
+    END LOOP;
 
-        IF v_org_id IS NULL THEN
-            INSERT INTO public.organizations (
-                nit,
-                name,
-                email,
-                is_active
-            ) VALUES (
-                v_nit,
-                v_company_name,
-                r.email,
-                TRUE
-            )
-            ON CONFLICT (nit) DO UPDATE SET updated_at = NOW()
-            RETURNING id INTO v_org_id;
-        END IF;
-
-        -- Actualizar o insertar usuario
-        IF EXISTS (SELECT 1 FROM public.users WHERE auth_user_id = r.id) THEN
-            UPDATE public.users SET
-                organization_id = v_org_id,
-                first_name = v_first_name,
-                last_name = v_last_name,
-                email = r.email,
-                role = COALESCE(NULLIF(TRIM(r.raw_user_meta_data->>'role'), ''), 'owner'),
-                updated_at = NOW()
-            WHERE auth_user_id = r.id;
-        ELSIF EXISTS (SELECT 1 FROM public.users WHERE email = r.email) THEN
-            UPDATE public.users SET
-                auth_user_id = r.id,
-                organization_id = v_org_id,
-                first_name = v_first_name,
-                last_name = v_last_name,
-                role = COALESCE(NULLIF(TRIM(r.raw_user_meta_data->>'role'), ''), 'owner'),
-                updated_at = NOW()
-            WHERE email = r.email;
-        ELSE
-            INSERT INTO public.users (
-                auth_user_id,
-                organization_id,
-                first_name,
-                last_name,
-                email,
-                role
-            ) VALUES (
-                r.id,
-                v_org_id,
-                v_first_name,
-                v_last_name,
-                r.email,
-                COALESCE(NULLIF(TRIM(r.raw_user_meta_data->>'role'), ''), 'owner')
-            );
-        END IF;
-
+    FOR account IN
+        SELECT a.id, a.email, a.raw_user_meta_data FROM auth.users AS a
+        WHERE NOT EXISTS (SELECT 1 FROM public.users AS p WHERE p.auth_user_id = a.id)
+    LOOP
+        PERFORM licitia_private.sync_account(account.id, account.email, account.raw_user_meta_data);
     END LOOP;
 END;
 $$;
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+    AFTER INSERT OR UPDATE OF email ON auth.users
+    FOR EACH ROW EXECUTE FUNCTION licitia_private.handle_new_user();
+-- Sin CASCADE. Si hay otro disparador personalizado que dependa de la
+-- función anterior, la migración se detiene en vez de dejarlo activo.
+DROP FUNCTION IF EXISTS public.handle_new_user();
+
+CREATE OR REPLACE FUNCTION licitia_private.current_organization_id()
+RETURNS uuid LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$
+    SELECT p.organization_id
+    FROM public.users AS p
+    JOIN public.organizations AS org ON org.id = p.organization_id
+    WHERE p.auth_user_id = (SELECT auth.uid()) AND p.membership_verified_at IS NOT NULL
+      AND p.deleted_at IS NULL AND org.deleted_at IS NULL AND org.is_active
+$$;
+REVOKE ALL ON FUNCTION licitia_private.current_organization_id() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION licitia_private.current_organization_id() TO authenticated;
+
+ALTER TABLE public.organizations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.organizations, public.users FROM PUBLIC, anon, authenticated;
+REVOKE INSERT (auth_user_id, organization_id, role, membership_verified_at),
+       UPDATE (auth_user_id, organization_id, role, membership_verified_at)
+    ON public.users FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON public.organizations, public.users TO authenticated;
+GRANT UPDATE (first_name, last_name) ON public.users TO authenticated;
+
+DROP POLICY IF EXISTS "Users can read own profile and org members" ON public.users;
+DROP POLICY IF EXISTS "Users can update own profile" ON public.users;
+DROP POLICY IF EXISTS "Users can insert own profile" ON public.users;
+DROP POLICY IF EXISTS "LicitIA verified profile read boundary" ON public.users;
+DROP POLICY IF EXISTS "LicitIA verified profile write boundary" ON public.users;
+CREATE POLICY "Users can read own profile and org members" ON public.users
+    FOR SELECT TO authenticated USING (true);
+CREATE POLICY "LicitIA verified profile read boundary" ON public.users AS RESTRICTIVE
+    FOR SELECT TO authenticated USING (
+        deleted_at IS NULL AND (
+            auth_user_id = (SELECT auth.uid()) OR
+            (membership_verified_at IS NOT NULL AND organization_id = (SELECT licitia_private.current_organization_id()))
+        )
+    );
+CREATE POLICY "Users can update own profile" ON public.users
+    FOR UPDATE TO authenticated USING (auth_user_id = (SELECT auth.uid()))
+    WITH CHECK (auth_user_id = (SELECT auth.uid()));
+CREATE POLICY "LicitIA verified profile write boundary" ON public.users AS RESTRICTIVE
+    FOR UPDATE TO authenticated USING (auth_user_id = (SELECT auth.uid()) AND deleted_at IS NULL)
+    WITH CHECK (auth_user_id = (SELECT auth.uid()) AND deleted_at IS NULL);
+
+DROP POLICY IF EXISTS "Users can view their organization" ON public.organizations;
+DROP POLICY IF EXISTS "Users can update their organization" ON public.organizations;
+DROP POLICY IF EXISTS "Authenticated users can create organizations" ON public.organizations;
+DROP POLICY IF EXISTS "LicitIA verified organization boundary" ON public.organizations;
+CREATE POLICY "Users can view their organization" ON public.organizations
+    FOR SELECT TO authenticated USING (true);
+CREATE POLICY "LicitIA verified organization boundary" ON public.organizations AS RESTRICTIVE
+    FOR ALL TO authenticated USING (id = (SELECT licitia_private.current_organization_id()))
+    WITH CHECK (id = (SELECT licitia_private.current_organization_id()));
+
+-- Tablas de negocio por empresa del esquema base, si existen en el proyecto.
+DO $$
+DECLARE
+    tenant_table text;
+BEGIN
+    FOREACH tenant_table IN ARRAY ARRAY['financial_profiles', 'company_experiences', 'compatibility_evaluations', 'submission_checklists']
+    LOOP
+        IF to_regclass(format('public.%I', tenant_table)) IS NOT NULL THEN
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tenant_table);
+            EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, anon', tenant_table);
+            EXECUTE format('DROP POLICY IF EXISTS "LicitIA verified company membership" ON public.%I', tenant_table);
+            EXECUTE format('DROP POLICY IF EXISTS "LicitIA verified company data boundary" ON public.%I', tenant_table);
+            EXECUTE format('CREATE POLICY "LicitIA verified company membership" ON public.%I FOR ALL TO authenticated USING (true)', tenant_table);
+            EXECUTE format(
+                'CREATE POLICY "LicitIA verified company data boundary" ON public.%I AS RESTRICTIVE FOR ALL TO authenticated
+                 USING (organization_id = (SELECT licitia_private.current_organization_id()))
+                 WITH CHECK (organization_id = (SELECT licitia_private.current_organization_id()))', tenant_table
+            );
+        END IF;
+    END LOOP;
+END;
+$$;
+
+COMMIT;

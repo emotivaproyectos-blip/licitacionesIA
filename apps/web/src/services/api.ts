@@ -954,7 +954,7 @@ export async function queryTenderAssistant(payload: TenderQueryPayload): Promise
   try {
     const res = await fetch(`${API_BASE_URL}/api/v1/chat/tender-query`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...await (await import('./supabase')).apiAuthorization() },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(8000)
     });
@@ -964,6 +964,11 @@ export async function queryTenderAssistant(payload: TenderQueryPayload): Promise
       if (data && data.answer) {
         return data;
       }
+    }
+    if ([401, 403, 429].includes(res.status)) {
+      const { detail } = await res.json();
+      const answer = typeof detail === 'string' ? detail : 'Se alcanzó el límite de consultas. Intenta más tarde.';
+      return { answer, model_used: 'LicitIA', provider: 'LicitIA', success: false };
     }
   } catch (backendError) {
     console.info('[Legal Assistant Client] Backend API no disponible, ejecutando Motor Contextual de Normativa CCE en cliente.');
@@ -1133,7 +1138,7 @@ export async function auditTenderDocumentsApi(
   try {
     const res = await fetch(`${API_BASE_URL}/api/v1/secop/audit-documents`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...await (await import('./supabase')).apiAuthorization() },
       body: JSON.stringify({
         tender_data: tenderData,
         company_profile: companyProfile
@@ -1183,6 +1188,7 @@ export async function uploadAndExtractProponentFicha(file: File): Promise<Propon
 
   const res = await fetch(`${API_BASE_URL}/api/v1/proponent-profile/upload-extract`, {
     method: 'POST',
+    headers: await (await import('./supabase')).apiAuthorization(),
     body: formData
   });
 

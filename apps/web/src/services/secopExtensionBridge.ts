@@ -1,154 +1,152 @@
-/**
- * LicitIA - SECOP Extension Bridge Service
- * Conecta la aplicación web con la extensión oficial de Chrome para ejecutar
- * la radicación en segundo plano ante SECOP II sin salir de la plataforma.
- */
+import type { SecopPortalTracking } from './secopTracking';
 
 export interface ExtensionStatus {
   installed: boolean;
   version?: string;
+  protocol?: number;
+  tracking?: boolean;
 }
 
-export interface RadicacionProgressEvent {
-  step: number;
-  totalSteps: number;
-  statusText: string;
+export interface TrackingScope {
+  userEmail: string;
+  providerNit: string;
+  providerName: string;
+  applicationId: string;
+  radicadoCode: string;
+  processNumber: string;
+  secopId?: string;
+  processUrl?: string;
+  entityName: string;
+}
+
+export interface TrackingScan {
+  status: 'scanning' | 'done' | 'partial';
+  result?: SecopPortalTracking;
+  reason?: string;
+}
+
+export interface OfferScope {
+  userEmail: string;
+  providerNit: string;
+  tenderId: string;
+}
+
+export interface OfferDocument {
+  id: string;
+  requirement: string;
+  name: string;
+  size: number;
+  expiresOn?: string;
+  status: 'pending' | 'stored' | 'selected' | 'attached' | 'verified' | 'expired' | 'failed' | 'review';
   detail?: string;
 }
 
-export interface RadicacionResult {
-  tenderId: string;
-  processNumber: string;
-  radicadoCode: string;
-  submittedAt: string;
-  secopVerifiedEmail: string;
-  receiptUrl?: string | null;
-  sourcePlatform: string;
-}
-
-export interface RadicacionError {
-  code: string;
+export interface OfferDraft {
+  id: string;
+  phase: 'collecting' | 'opening' | 'preparing' | 'needs_review' | 'awaiting_confirmation' | 'submitted' | 'interrupted';
   message: string;
-  secopEmailFound?: string;
-  expectedEmail?: string;
+  draftName: string;
+  documents: OfferDocument[];
+  priceVerified: boolean;
+  saveStatus?: 'saving' | 'saved' | 'failed';
+  proposedBudget: number;
+  receipt?: { radicadoCode: string; submittedAt: string; receiptUrl: string };
 }
 
-export interface SubmitToSecopPayload {
-  userEmail: string;
-  tenderId: string;
+export interface OfferDetails extends OfferScope {
+  providerName: string;
   processNumber: string;
   secopId?: string;
   sourcePlatform: string;
   processUrl?: string;
-  entityName: string;
   proposedBudget: number;
-  files: Array<{
-    name: string;
-    type: string;
-    base64?: string;
-  }>;
 }
 
-/**
- * Comprueba si la extensión de Chrome está instalada y disponible
- */
-export async function checkExtensionAvailability(): Promise<ExtensionStatus> {
-  // 1. Detección síncrona en el DOM inyectada por el web_bridge
-  if (typeof document !== 'undefined') {
-    const isInstalled = document.documentElement.getAttribute('data-licitia-extension-installed') === 'true';
-    if (isInstalled) {
-      const version = document.documentElement.getAttribute('data-licitia-extension-version') || '1.0.0';
-      return { installed: true, version };
-    }
-  }
+export type OfferFile = Omit<OfferDocument, 'status' | 'size' | 'detail'> & { blob: Blob };
 
-  // 2. Comprobación mediante ping postMessage con timeout de 400ms
-  return new Promise((resolve) => {
-    const requestId = 'ping-' + Date.now();
-    const timeout = setTimeout(() => {
-      window.removeEventListener('message', handler);
-      resolve({ installed: false });
-    }, 450);
-
-    const handler = (event: MessageEvent) => {
-      if (
-        event.data &&
-        event.data.source === 'LICITIA_EXTENSION' &&
-        (event.data.type === 'PONG' || event.data.type === 'EXTENSION_READY')
-      ) {
-        clearTimeout(timeout);
-        window.removeEventListener('message', handler);
-        resolve({
-          installed: true,
-          version: event.data.version || '1.0.0'
-        });
-      }
+function send<T>(action: string, type: string, payload?: object, fields?: object, timeoutMs = 12000): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const requestId = crypto.randomUUID();
+    const origin = window.location.origin;
+    const finish = () => {
+      clearTimeout(timer);
+      window.removeEventListener('message', receive);
     };
-
-    window.addEventListener('message', handler);
-    window.postMessage({ source: 'LICITIA_WEB', action: 'PING', requestId }, '*');
+    const receive = (event: MessageEvent) => {
+      if (event.source !== window || event.origin !== origin || event.data?.source !== 'LICITIA_EXTENSION'
+          || event.data.requestId !== requestId || event.data.type !== type) return;
+      finish();
+      if (type === 'PONG') resolve(event.data as T);
+      else if (event.data.result?.error) reject(new Error(event.data.result.error));
+      else resolve(event.data.result as T);
+    };
+    const timer = setTimeout(() => {
+      finish();
+      reject(new Error('La extensión no respondió. Recarga LicitIA o retoma desde el asistente.'));
+    }, timeoutMs);
+    window.addEventListener('message', receive);
+    window.postMessage({ source: 'LICITIA_WEB', requestId, action, payload, ...fields }, origin);
   });
 }
 
-/**
- * Convierte un objeto File en base64 para transmitir a la extensión
- */
-export function fileToBase64(file: File | Blob): Promise<string> {
+export async function checkExtensionAvailability(): Promise<ExtensionStatus> {
+  try {
+    const status = await send<ExtensionStatus>('PING', 'PONG', undefined, undefined, 750);
+    return { installed: true, version: status.version, protocol: status.protocol, tracking: status.tracking };
+  } catch {
+    const version = document.documentElement.getAttribute('data-licitia-extension-version');
+    return version ? { installed: true, version } : { installed: false };
+  }
+}
+
+export async function readApplicationUpdates(action: 'START' | 'GET' | 'OPEN', scope: TrackingScope): Promise<TrackingScan | null> {
+  const response = await send<{ tracking?: TrackingScan }>('TRACK_' + action, 'TRACK_REPLY', scope, undefined, 4500);
+  return response.tracking ?? null;
+}
+
+function command(action: 'GET' | 'START' | 'FILE' | 'OPEN', scope: OfferScope & { documents?: Omit<OfferDocument, 'status'>[] }, fields?: object, timeoutMs?: number) {
+  return send<{ job?: OfferDraft | null }>('OFFER_' + action, 'OFFER_REPLY', scope, fields, timeoutMs);
+}
+
+export async function getOfferDraft(scope: OfferScope): Promise<OfferDraft | null> {
+  return (await command('GET', scope)).job ?? null;
+}
+
+export async function reopenOfferDraft(scope: OfferScope, jobId: string, { focus = true, retry = false } = {}): Promise<OfferDraft | null> {
+  return (await command('OPEN', scope, { jobId, focus, retry })).job ?? null;
+}
+
+function fileToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result as string);
-    reader.onerror = error => reject(error);
-    reader.readAsDataURL(file);
+    reader.onerror = () => reject(new Error('No se pudo leer uno de los anexos.'));
+    reader.readAsDataURL(blob);
   });
 }
 
-/**
- * Inicia la radicación oficial a través de la extensión en segundo plano
- */
-export function submitTenderViaExtension(
-  payload: SubmitToSecopPayload,
-  onProgress: (progress: RadicacionProgressEvent) => void
-): Promise<RadicacionResult> {
-  return new Promise((resolve, reject) => {
-    const requestId = 'radicacion-' + Date.now() + '-' + Math.random().toString(36).substr(2, 6);
-
-    const handler = (event: MessageEvent) => {
-      if (!event.data || event.data.source !== 'LICITIA_EXTENSION') return;
-      if (event.data.requestId && event.data.requestId !== requestId) return;
-
-      const { type, step, totalSteps, statusText, detail, result, error } = event.data;
-
-      // Evento de progreso
-      if (type === 'RADICACION_PROGRESS') {
-        onProgress({
-          step: step || 1,
-          totalSteps: totalSteps || 4,
-          statusText: statusText || 'Procesando en segundo plano...',
-          detail: detail || ''
-        });
+export async function prepareOfferDraft(
+  details: OfferDetails, files: OfferFile[], onProgress: (job: OfferDraft) => void,
+): Promise<OfferDraft> {
+  const documents = files.map(({ blob, ...doc }) => ({ ...doc, size: blob.size }));
+  const result = await command('START', { ...details, documents });
+  let job = result.job;
+  if (!job) throw new Error('La extensión no pudo iniciar el borrador.');
+  onProgress(job);
+  if (job.phase === 'collecting') {
+    for (const doc of job.documents.filter(item => item.status === 'pending')) {
+      const source = files.find(file => file.id === doc.id && file.name === doc.name && file.blob.size === doc.size);
+      if (!source) throw new Error('Vuelve a adjuntar ' + doc.name + ' para completar la preparación guardada.');
+      const data = await fileToBase64(source.blob);
+      const progress = await command('FILE', details, { jobId: job.id, fileId: doc.id, data }, 30000);
+      if (progress.job) {
+        job = progress.job;
+        onProgress(job);
       }
-
-      // Evento de éxito
-      if (type === 'RADICACION_SUCCESS') {
-        window.removeEventListener('message', handler);
-        resolve(result as RadicacionResult);
-      }
-
-      // Evento de error
-      if (type === 'RADICACION_ERROR') {
-        window.removeEventListener('message', handler);
-        reject(error as RadicacionError);
-      }
-    };
-
-    window.addEventListener('message', handler);
-
-    // Enviar la orden a la extensión mediante el web_bridge
-    window.postMessage({
-      source: 'LICITIA_WEB',
-      action: 'START_RADICACION',
-      requestId,
-      payload
-    }, '*');
-  });
+    }
+  }
+  const open = await reopenOfferDraft(details, job.id, { focus: false });
+  if (!open) throw new Error('No se pudo abrir el borrador de SECOP II.');
+  onProgress(open);
+  return open;
 }

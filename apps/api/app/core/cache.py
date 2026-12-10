@@ -135,12 +135,12 @@ class CacheManager:
                 await asyncio.wait_for(client.ping(), timeout=0.4)
                 self._redis_client = client
                 self._redis_connected = True
-                logger.info(f"[LicitIA Cache] Conexión exitosa a Redis L2 en {self.redis_url}")
+                logger.info("[LicitIA Cache] Conexión exitosa a Redis L2.")
                 return self._redis_client
-            except Exception as e:
+            except Exception:
                 self._redis_connected = False
                 self._redis_client = None
-                logger.debug(f"[LicitIA Cache] Redis no disponible ({e}). Operando con caché L1 en memoria.")
+                logger.debug("[LicitIA Cache] Redis no disponible. Operando con caché L1 en memoria.")
                 return None
 
     async def get(self, key: str) -> Optional[Any]:
@@ -160,8 +160,8 @@ class CacheManager:
                     # Poblamos L1 para próximas peticiones en este mismo worker
                     self.l1.set(key, parsed, ttl_seconds=60)
                     return parsed
-            except Exception as e:
-                logger.debug(f"[Cache L2 Error] {e}")
+            except Exception:
+                logger.debug("[Cache L2] No se pudo leer la entrada.")
 
         return None
 
@@ -176,8 +176,8 @@ class CacheManager:
             try:
                 raw = json.dumps(value, default=str)
                 await asyncio.wait_for(redis.setex(key, ttl_seconds, raw), timeout=0.3)
-            except Exception as e:
-                logger.debug(f"[Cache L2 Set Error] {e}")
+            except Exception:
+                logger.debug("[Cache L2] No se pudo guardar la entrada.")
 
     async def delete(self, key: str) -> None:
         """Elimina de L1 y L2."""
@@ -195,10 +195,16 @@ class CacheManager:
         redis = await self._get_redis()
         if redis:
             try:
-                keys = await asyncio.wait_for(redis.keys(f"{prefix}*"), timeout=0.5)
-                if keys:
-                    await asyncio.wait_for(redis.delete(*keys), timeout=0.5)
-                    count = max(count, len(keys))
+                remote_count = 0
+                async with asyncio.timeout(1):
+                    cursor = 0
+                    while True:
+                        cursor, keys = await redis.scan(cursor=cursor, match=f"{prefix}*", count=100)
+                        if keys:
+                            remote_count += await redis.unlink(*keys)
+                        if not cursor:
+                            break
+                count = max(count, remote_count)
             except Exception:
                 pass
         return count
@@ -208,7 +214,6 @@ class CacheManager:
         stats = self.l1.stats()
         redis = await self._get_redis()
         stats["redis_connected"] = bool(self._redis_connected and redis is not None)
-        stats["redis_url"] = self.redis_url if stats["redis_connected"] else "disconnected (fallback a L1 activo)"
         return stats
 
 

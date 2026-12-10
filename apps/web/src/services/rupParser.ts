@@ -133,7 +133,7 @@ export async function extractRupWithBackendAI(rawText: string, fileName?: string
   try {
     const res = await fetch(`${API_BASE_URL}/api/v1/rup/extract`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...await (await import('./supabase')).apiAuthorization() },
       body: JSON.stringify({
         text: rawText,
         filename: fileName || 'Certificado_RUP.pdf'

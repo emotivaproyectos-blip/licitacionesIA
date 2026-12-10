@@ -50,7 +50,7 @@ class GeminiProvider(BaseLLMProvider):
         )
         payload = {
             "contents": [{"parts": [{"text": f"{instruction}{prompt}"}]}],
-            "generationConfig": {"temperature": 0.2},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048},
         }
 
         try:

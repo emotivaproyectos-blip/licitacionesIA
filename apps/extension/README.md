@@ -1,37 +1,28 @@
-# LicitIA - Asistente Oficial de Radicación SECOP II (Chrome Extension)
+# LicitIA · Asistente para SECOP II
 
-Esta extensión de navegador permite **radicar ofertas públicas de forma real y automatizada en segundo plano** ante la plataforma **SECOP II (Colombia Compra Eficiente)** directamente desde la interfaz web de LicitIA, sin que el usuario tenga que salir de la aplicación ni ingresar contraseñas.
+La extensión abre el proceso en una pestaña visible de SECOP II y prepara una oferta identificada por un nombre de borrador único. Trabaja con la sesión del proveedor que ya esté iniciada en el navegador.
 
----
+## Preparar y confirmar una oferta
 
-## Características Principales
+1. Abre el expediente en LicitIA, confirma el precio y adjunta la carta firmada y los soportes.
+2. Selecciona **Preparar oferta en SECOP II**. Si el portal requiere una suscripción al proceso, hazla en SECOP II y vuelve al área de trabajo.
+3. Sigue el estado de cada archivo desde LicitIA. La extensión puede abrir el cargador del requisito, seleccionar el archivo, anexarlo y pulsar **Guardar** o **Validar y actualizar** en el borrador. Identifica cada archivo como guardado cuando SECOP II confirma la operación.
+4. Si el portal rechaza un archivo o falta identificar su requisito, revisa el detalle del resultado en LicitIA. Usa **Reintentar pendientes** para comprobar el borrador y retomar la carga. Los cuestionarios de varios ítems o lotes pueden requerir revisión en SECOP II.
+5. Cuando LicitIA muestre **Oferta lista para confirmar**, abre el borrador, revisa el cuestionario y confirma personalmente el envío en SECOP II. Si el código de la oferta no aparece en **Mis ofertas**, abre el detalle o la constancia de esa fila.
+6. Regresa al asistente de LicitIA para ver el radicado guardado. El asistente toma la fecha de presentación cuando SECOP II la muestra en la oferta identificada.
 
-1. **Automatización en Segundo Plano (*Background Tab*):**
-   Abre una pestaña oculta e invisible de SECOP II para verificar la oferta, inyectar los documentos del expediente y presentar la propuesta.
-2. **Validación de Identidad por Correo:**
-   Verifica que la sesión activa en SECOP II pertenezca al mismo correo registrado en LicitIA, evitando radicar accidentalmente a nombre de otra empresa o razón social.
-3. **Inyección Automática de Documentos:**
-   Diligencia la oferta económica e inyecta la Carta de Presentación firmada y demás anexos en los campos de archivo correspondientes mediante la API `DataTransfer`.
-4. **Captura del Radicado Oficial Real:**
-   Extrae el número oficial de oferta (`CO1.OFR.XXXXXXX`) y la marca de tiempo certificada de Colombia Compra Eficiente, sincronizándolo en tiempo real con el buzón de LicitIA.
+## Retomar
 
----
+Usa **Retomar en SECOP II** desde la misma cuenta, proceso y perfil de navegador. Si la pestaña se cerró, abre en **Mis ofertas** el borrador con el nombre que muestra LicitIA. El progreso se guarda en el almacenamiento de la extensión y los archivos se guardan localmente en IndexedDB mientras se prepara el borrador. Cuando se registra el radicado, la extensión elimina sus copias temporales de los anexos.
 
-## Cómo Instalar la Extensión en Google Chrome o Microsoft Edge (30 segundos)
+## Instalar o actualizar en Chrome o Edge
 
-1. Abre tu navegador (Google Chrome, Microsoft Edge, Brave u Opera).
-2. Dirígete a la dirección: `chrome://extensions/` (o `edge://extensions/`).
-3. Activa la casilla **"Modo de desarrollador"** (ubicada en la esquina superior derecha).
-4. Haz clic en el botón **"Cargar descomprimida"** (*Load unpacked*).
-5. Selecciona la carpeta:
-   `c:\Users\EMOTIVA1\Desktop\apppostulaciones\apps\extension`
-6. ¡Listo! Verás la tarjeta de **LicitIA - Asistente de Radicación Oficial SECOP II**.
+Abre **Extensiones**, activa **Modo de desarrollador** y carga la carpeta **apps/extension** si aún no la tienes instalada. Si ya está cargada, usa **Recargar** en su tarjeta. Actualiza las pestañas de LicitIA y de SECOP II para usar la versión 1.3.
 
----
+## Consultar una oferta presentada
 
-## Arquitectura de Archivos
+Desde **Historial de postulaciones**, usa **Actualizar estados públicos** para consultar Datos Abiertos de SECOP II. En la postulación, **Consultar mensajes e informes** abre el expediente en otra pestaña y lee las publicaciones visibles. Para importar subsanaciones, usa la sesión del proveedor y deja visible **Mensajes** del mismo proceso. Si SECOP II solicita iniciar sesión o completar una validación de acceso, usa **Abrir expediente y continuar**.
 
-* `manifest.json`: Configuración Manifest V3 con permisos de tabs, scripting y dominios autorizados.
-* `web_bridge.js`: Canal de comunicación bidireccional seguro entre la app web de React y la extensión mediante `window.postMessage`.
-* `background.js`: Service worker que gestiona la apertura de pestañas en segundo plano y coordina los eventos.
-* `secop_automator.js`: Script que valida la sesión en `community.secop.gov.co`, verifica el correo, inyecta los archivos y confirma la oferta.
+El seguimiento privado está habilitado en el dominio de LicitIA y en el entorno local de desarrollo. El historial conserva fechas, asuntos y enlaces. Los plazos y el resultado de la oferta se importan cuando aparecen explícitamente en el portal.
+
+La guía de Colombia Compra Eficiente describe el cuestionario, el cargue y la presentación desde el portal. [Presentar ofertas en SECOP II](https://www.colombiacompra.gov.co/base-conocimiento/presentar-ofertas-secop-ii)

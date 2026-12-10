@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { 
   X, 
   Search, 
@@ -9,20 +9,11 @@ import {
   Clock, 
   AlertTriangle, 
   Building2, 
-  DollarSign, 
-  Calendar, 
   Award, 
   Check, 
-  ShieldCheck, 
-  Filter, 
-  SendHorizontal, 
   ChevronRight, 
   FileText, 
   AlertCircle, 
-  Loader2, 
-  Sparkles, 
-  Layers, 
-  Globe2, 
   BellRing, 
   Inbox,
   Trash2
@@ -31,31 +22,63 @@ import {
   ApplicationRecord, 
   SubmissionStatus, 
   syncApplicationsWithLiveSecop, 
-  saveApplicationsHistory,
+  saveSecopPortalTracking,
   deleteApplicationRecord,
   clearApplicationsHistory
 } from '../services/submissionsService';
-import { formatCOP } from '../services/dossierGenerator';
-import { formatFriendlyDate } from '../services/api';
+import { formatOfferPrice } from '../services/offerPricing';
+import { checkExtensionAvailability, readApplicationUpdates, type TrackingScan, type TrackingScope } from '../services/secopExtensionBridge';
+import { safeSecopTrackingUrl, type SecopNoticeType } from '../services/secopTracking';
+
+const checkDate = new Intl.DateTimeFormat('es-CO', {
+  dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Bogota',
+});
+
+const statusLabels: Record<SubmissionStatus, string> = {
+  EN_EVALUACION: 'En seguimiento',
+  INFORME_PRELIMINAR: 'Informe publicado',
+  SUBSANACION_REQUERIDA: 'Subsanación requerida',
+  ADJUDICADA: 'Adjudicada',
+  NO_ADJUDICADA: 'Oferta no adjudicada',
+  DESIERTA: 'Proceso desierto',
+};
+
+const noticeLabels: Record<SecopNoticeType, string> = {
+  INFORME: 'Informe',
+  SUBSANACION: 'Subsanación',
+  ADJUDICACION: 'Adjudicación',
+};
+
+function scannedMessage(scan: TrackingScan) {
+  const count = scan.result?.notices.length ?? 0;
+  return count ? `Expediente y buzón consultados. Se encontraron ${count} publicaciones o solicitudes relacionadas.`
+    : 'Expediente y buzón consultados. Sin publicaciones o solicitudes relacionadas en las secciones visibles.';
+}
 
 interface ApplicationsHistoryModalProps {
   isOpen: boolean;
+  accountId?: string;
   onClose: () => void;
   applications: ApplicationRecord[];
   onApplicationsChange: (updated: ApplicationRecord[]) => void;
   onOpenSubmissionReceipt?: (app: ApplicationRecord) => void;
+  onOpenContract?: (app: ApplicationRecord) => void;
   companyNit?: string;
   companyName?: string;
+  userEmail?: string;
 }
 
 export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> = ({
   isOpen,
+  accountId,
   onClose,
   applications,
   onApplicationsChange,
   onOpenSubmissionReceipt,
+  onOpenContract,
   companyNit,
-  companyName
+  companyName,
+  userEmail
 }) => {
   const [filterTab, setFilterTab] = useState<'all' | 'with_response' | 'in_evaluation' | 'awarded'>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
@@ -64,6 +87,32 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
   const [expandedAppId, setExpandedAppId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState<boolean>(false);
+  const [portalScan, setPortalScan] = useState<{ id: string; busy: boolean; message: string; canOpen?: boolean } | null>(null);
+  const mounted = useRef(false);
+  const runningPortal = useRef(false);
+  const pendingPortal = useRef<TrackingScope | null>(null);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!isOpen || !portalScan?.canOpen) return;
+    let active = true;
+    const completedInSecop = async () => {
+      const scope = pendingPortal.current;
+      if (!scope || runningPortal.current) return;
+      const scan = await readApplicationUpdates('GET', scope).catch(() => null);
+      if (!active || runningPortal.current || scope !== pendingPortal.current || !scan?.result) return;
+      onApplicationsChange(saveSecopPortalTracking(scope.applicationId, scan.result, companyNit, accountId));
+      if (scan.status === 'done') setPortalScan({ id: scope.applicationId, busy: false, message: scannedMessage(scan) });
+    };
+    window.addEventListener('focus', completedInSecop);
+    void completedInSecop();
+    return () => {
+      active = false;
+      window.removeEventListener('focus', completedInSecop);
+    };
+  }, [isOpen, portalScan?.canOpen, companyNit, accountId, onApplicationsChange]);
 
   if (!isOpen) return null;
 
@@ -71,14 +120,65 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
     setIsSyncing(true);
     setSyncNotice(null);
     try {
-      const result = await syncApplicationsWithLiveSecop(companyNit);
+      const result = await syncApplicationsWithLiveSecop(companyNit, accountId);
+      if (!mounted.current) return;
       onApplicationsChange(result.applications);
-      setSyncNotice(`Sincronización completada: ${result.updatedCount} procesos verificados en SECOP I & II.`);
-      setTimeout(() => setSyncNotice(null), 4000);
-    } catch (err) {
-      console.error('Error sincronizando con SECOP:', err);
+      setSyncNotice([
+        result.checkedCount ? `${result.checkedCount} postulaciones verificadas en Datos Abiertos de SECOP II.` : 'Sin postulaciones verificadas en esta consulta.',
+        result.missingCount ? `${result.missingCount} sin coincidencia en la fuente pública.` : '',
+        result.failedCount ? `${result.failedCount} con error de consulta. Puedes volver a intentarlo.` : '',
+        result.ignoredCount ? `${result.ignoredCount} corresponden a SECOP I.` : '',
+      ].filter(Boolean).join(' '));
+    } catch {
+      if (mounted.current) setSyncNotice('No pudimos consultar Datos Abiertos de SECOP II. Vuelve a intentarlo.');
     } finally {
-      setIsSyncing(false);
+      if (mounted.current) setIsSyncing(false);
+    }
+  };
+
+  const handlePortal = async (app: ApplicationRecord, open = false) => {
+    if (runningPortal.current) return;
+    if (!companyNit || !userEmail) {
+      setPortalScan({ id: app.id, busy: false, message: 'Inicia sesión en LicitIA con la empresa que presentó esta oferta.' });
+      return;
+    }
+    runningPortal.current = true;
+    setPortalScan({ id: app.id, busy: true, message: 'Consultando el expediente y el buzón del proveedor en SECOP II…' });
+    let started = false;
+    try {
+      const extension = await checkExtensionAvailability();
+      if (!extension.tracking) throw new Error('Instala o actualiza la extensión de LicitIA a la versión 1.3.0 y recarga esta página.');
+      const scope: TrackingScope = {
+        userEmail, providerNit: companyNit, providerName: companyName ?? '', applicationId: app.id,
+        radicadoCode: app.radicadoCode, processNumber: app.processNumber, secopId: app.secopId ?? app.tenderId,
+        processUrl: app.tracking?.processUrl ?? app.processUrl, entityName: app.entityName,
+      };
+      pendingPortal.current = scope;
+      const run = async (action: 'START' | 'OPEN' | 'GET') => {
+        const scan = await readApplicationUpdates(action, scope);
+        if (scan?.result && mounted.current) onApplicationsChange(saveSecopPortalTracking(app.id, scan.result, companyNit, accountId));
+        return scan;
+      };
+      let scan: TrackingScan | null = await run(open ? 'OPEN' : 'START');
+      started = Boolean(scan);
+      const until = Date.now() + 28000;
+      while (mounted.current && scan?.status === 'scanning' && Date.now() < until) {
+        await new Promise(resolve => setTimeout(resolve, 1400));
+        if (!mounted.current) return;
+        scan = await run('GET');
+      }
+      if (!mounted.current) return;
+      if (scan?.status === 'done') {
+        setPortalScan({ id: app.id, busy: false, message: scannedMessage(scan) });
+      } else {
+        setPortalScan({ id: app.id, busy: false, canOpen: started, message: scan?.reason
+          ?? 'La consulta quedó incompleta. Abre el expediente en SECOP II y verifica que esté visible el proceso de esta oferta.' });
+      }
+    } catch (error) {
+      if (mounted.current) setPortalScan({ id: app.id, busy: false, canOpen: started,
+        message: error instanceof Error ? error.message : 'No pudimos consultar el expediente de SECOP II.' });
+    } finally {
+      runningPortal.current = false;
     }
   };
 
@@ -89,7 +189,7 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
 
   const confirmDelete = () => {
     if (confirmDeleteId) {
-      const updated = deleteApplicationRecord(confirmDeleteId, companyNit);
+      const updated = deleteApplicationRecord(confirmDeleteId, companyNit, accountId);
       onApplicationsChange(updated);
       setConfirmDeleteId(null);
     }
@@ -100,7 +200,7 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
   };
 
   const confirmClear = () => {
-    const updated = clearApplicationsHistory(companyNit);
+    const updated = clearApplicationsHistory(companyNit, accountId);
     onApplicationsChange(updated);
     setConfirmClearAll(false);
   };
@@ -147,7 +247,7 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
                 </h2>
                 <span className="px-2.5 py-0.5 text-[10px] font-bold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 rounded-full border border-emerald-200 dark:border-emerald-800 flex items-center gap-1">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                  SECOP I & II EN VIVO
+                  Seguimiento SECOP II
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -172,11 +272,11 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
             {/* BOTÓN SINCRONIZAR EN TIEMPO REAL CON SECOP */}
             <button
               onClick={handleSync}
-              disabled={isSyncing}
+              disabled={isSyncing || !applications.length}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/50 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-semibold text-xs transition-colors shadow-xs"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-blue-600' : ''}`} />
-              <span>{isSyncing ? 'Verificando SECOP...' : 'Sincronizar Estados en Vivo'}</span>
+              <span>{isSyncing ? 'Consultando…' : 'Actualizar estados públicos'}</span>
             </button>
 
             <button
@@ -190,8 +290,8 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
 
         {/* NOTIFICACIÓN DE SINCRONIZACIÓN */}
         {syncNotice && (
-          <div className="bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-800 px-6 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+          <div role="status" className="bg-blue-50 dark:bg-blue-950/40 border-b border-blue-200 dark:border-blue-800 px-6 py-2 text-xs font-semibold text-blue-800 dark:text-blue-300 flex items-center gap-2">
+            <RefreshCw className="w-4 h-4 text-blue-600" />
             <span>{syncNotice}</span>
           </div>
         )}
@@ -216,9 +316,9 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
             </div>
 
             <div className="p-3.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-xs">
-              <span className="text-[11px] font-medium text-blue-600 dark:text-blue-400 block">En Evaluación</span>
+                <span className="text-[11px] font-medium text-blue-600 dark:text-blue-400 block">En seguimiento</span>
               <p className="text-xl font-bold text-blue-600 dark:text-blue-400 mt-1">{inEvaluationCount}</p>
-              <span className="text-[10px] text-slate-400">Revisión por Comité</span>
+              <span className="text-[10px] text-slate-400">Estado de la oferta por verificar</span>
             </div>
 
             <div className="p-3.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-xs">
@@ -264,7 +364,7 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
                 }`}
               >
-                En Evaluación ({inEvaluationCount})
+                En seguimiento ({inEvaluationCount})
               </button>
 
               <button
@@ -361,18 +461,13 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
                           {app.status === 'EN_EVALUACION' && <Clock className="w-3.5 h-3.5" />}
                           {app.status === 'ADJUDICADA' && <Award className="w-3.5 h-3.5" />}
                           
-                          <span>
-                            {app.status === 'INFORME_PRELIMINAR' && 'Informe Preliminar Publicado'}
-                            {app.status === 'SUBSANACION_REQUERIDA' && 'Subsanación Requerida'}
-                            {app.status === 'EN_EVALUACION' && 'En Evaluación de Ofertas'}
-                            {app.status === 'ADJUDICADA' && 'Adjudicada (Ganada 🎉)'}
-                          </span>
+                          <span>{statusLabels[app.status]}</span>
                         </span>
 
                         <div className="text-xs">
                           <span className="text-slate-400 block text-[10px]">Valor Propuesto</span>
                           <span className="font-bold text-slate-900 dark:text-white font-mono">
-                            {formatCOP(app.proposedValue)} COP
+                            {formatOfferPrice(app.proposedValue)} COP
                           </span>
                         </div>
                       </div>
@@ -451,13 +546,40 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
                           <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
                             <Clock className="w-4 h-4 text-blue-500 animate-pulse flex-shrink-0" />
                             <span>
-                              <strong>En Revisión Activa:</strong> La entidad se encuentra revisando las ofertas. Se notificará tan pronto se publique el informe preliminar.
+                              {app.tracking?.portalCheckedAt ? 'Sin respuestas importadas de las secciones consultadas.' : 'Consulta SECOP II para ver publicaciones y mensajes de la entidad.'}
                             </span>
                           </div>
-                          <span className="text-[10px] text-slate-400 whitespace-nowrap">Radicada el {app.submittedAt}</span>
+                          <span className="text-[10px] text-slate-400">{app.submittedAt || 'Fecha de radicación pendiente'}</span>
                         </div>
                       )}
                     </div>
+
+                    {!isSecop1 && (
+                      <div className="mt-3 space-y-2 text-xs text-slate-600 dark:text-slate-300">
+                        {app.tracking?.processState && <p><strong>Estado del proceso</strong> · {app.tracking.processState}{app.tracking.processPhase && ` · ${app.tracking.processPhase}`}</p>}
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
+                          <span>Datos Abiertos · {app.tracking?.publicCheckedAt ? checkDate.format(new Date(app.tracking.publicCheckedAt)) : 'Por consultar'}</span>
+                          <span>Publicaciones · {app.tracking?.portalPublicCheckedAt ? checkDate.format(new Date(app.tracking.portalPublicCheckedAt)) : 'Por consultar'}</span>
+                          <span>Buzón del proveedor · {app.tracking?.privateCheckedAt ? checkDate.format(new Date(app.tracking.privateCheckedAt)) : 'Por consultar'}</span>
+                        </div>
+                        {app.entityResponse.hasResponse && safeSecopTrackingUrl(app.entityResponse.officialDocUrl) && (
+                          <a href={safeSecopTrackingUrl(app.entityResponse.officialDocUrl)} target="_blank" rel="noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline dark:text-blue-300">
+                            Abrir fuente en SECOP II <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                        {portalScan?.id === app.id && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p role="status">{portalScan.message}</p>
+                            {portalScan.canOpen && (
+                              <button type="button" onClick={() => void handlePortal(app, true)} className="font-semibold text-blue-700 underline dark:text-blue-300">
+                                Abrir expediente y continuar
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {/* LÍNEA DE TIEMPO EXPANDIBLE */}
                     {isExpanded && (
@@ -467,7 +589,7 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
                         </h4>
 
                         <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-                          {app.timeline.map((item, idx) => (
+                          {(app.tracking ? app.timeline : app.timeline.slice(0, 1)).map((item, idx) => (
                             <div 
                               key={idx} 
                               className={`p-3 rounded-lg border text-xs space-y-1 ${
@@ -487,12 +609,34 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
                             </div>
                           ))}
                         </div>
+                        {!!app.tracking?.notices.length && (
+                          <ul aria-label="Publicaciones y solicitudes de SECOP II" className="divide-y divide-slate-200 rounded-lg border border-slate-200 px-3 text-xs dark:divide-slate-800 dark:border-slate-800">
+                            {app.tracking.notices.map((notice, index) => (
+                              <li key={JSON.stringify([notice.type, notice.title, notice.date, index])} className="flex flex-wrap items-center justify-between gap-1 py-2 text-slate-700 dark:text-slate-300">
+                                <span><strong>{noticeLabels[notice.type]}</strong> · {notice.title}{notice.date && ` · ${notice.date}`}
+                                  {notice.deadline && ` · Plazo publicado ${notice.deadline}`}{notice.answered && ' · Respondida'}</span>
+                                {safeSecopTrackingUrl(notice.url) && (
+                                  <a href={safeSecopTrackingUrl(notice.url)} target="_blank" rel="noreferrer" className="font-semibold text-blue-700 hover:underline dark:text-blue-300">
+                                    Ver en SECOP II
+                                  </a>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
                       </div>
                     )}
 
                     {/* BOTONES DE ACCIÓN */}
                     <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between flex-wrap gap-2 text-xs">
                       <div className="flex items-center gap-2">
+                        {!isSecop1 && (
+                          <button type="button" onClick={() => void handlePortal(app)} disabled={portalScan?.busy}
+                            className="flex items-center gap-1.5 rounded-lg bg-blue-50 px-3 py-1.5 font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60 dark:bg-blue-950 dark:text-blue-200">
+                            <RefreshCw className={`h-3.5 w-3.5 ${portalScan?.id === app.id && portalScan.busy ? 'animate-spin' : ''}`} />
+                            Consultar mensajes e informes
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setExpandedAppId(isExpanded ? null : app.id)}
@@ -503,10 +647,23 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
                         </button>
                       </div>
 
-                      <div className="flex items-center gap-2">
-                        {app.processUrl && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {app.status === 'ADJUDICADA' && onOpenContract && (
+                          <button type="button" onClick={() => onOpenContract(app)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 px-3 py-1.5 font-semibold text-blue-800 hover:bg-blue-100 dark:bg-blue-950 dark:text-blue-200">
+                            <FileText className="h-3.5 w-3.5" />
+                            Ficha de contrato
+                          </button>
+                        )}
+                        {app.receiptUrl?.startsWith('https://community.secop.gov.co/') && (
+                          <a href={app.receiptUrl} target="_blank" rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 px-3 py-1.5 font-semibold text-blue-800 hover:bg-blue-100 dark:bg-blue-950 dark:text-blue-200">
+                            Ver radicado en SECOP II <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                        {(app.tracking?.processUrl || app.processUrl) && (
                           <a
-                            href={app.processUrl}
+                            href={app.tracking?.processUrl || app.processUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-semibold transition-colors"

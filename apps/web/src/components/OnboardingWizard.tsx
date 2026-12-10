@@ -48,6 +48,7 @@ interface OnboardingWizardProps {
   onComplete: (companyData: any) => void;
   initialCompanyName?: string;
   initialNit?: string;
+  accountId?: string;
 }
 
 // Normalizar NIT (elimina puntos, guiones, espacios y ceros a la izquierda)
@@ -77,15 +78,15 @@ function formatCOP(val: number): string {
   }).format(val);
 }
 
-const STORAGE_DRAFT_KEY = 'licitia_onboarding_draft_v1';
 
 export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ 
   isOpen, 
   onClose, 
   onComplete,
   initialCompanyName = 'Emotiva Tech S.A.S.',
-  initialNit = '901.452.890-1'
+  initialNit = '901.452.890-1', accountId
 }) => {
+  const draftKey = accountId ? `licitia_onboarding_draft_v2:${accountId}` : null;
   // Ruta de incorporación: 'select' (elección inicial), 'with_rup' (flujo clásico), 'without_rup' (mínima cuantía)
   const [route, setRoute] = useState<'select' | 'with_rup' | 'without_rup'>('select');
   
@@ -167,9 +168,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
 
   // Cargar borrador previo si existe
   useEffect(() => {
-    if (isOpen && typeof window !== 'undefined') {
+    if (isOpen && draftKey && typeof window !== 'undefined') {
       try {
-        const raw = localStorage.getItem(STORAGE_DRAFT_KEY);
+        const raw = localStorage.getItem(draftKey);
         if (raw) {
           const draft = JSON.parse(raw);
           if (draft && draft.name) {
@@ -181,7 +182,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         }
       } catch (_) {}
     }
-  }, [isOpen]);
+  }, [isOpen, draftKey]);
 
   const handleSaveDraft = () => {
     if (typeof window === 'undefined') return;
@@ -197,7 +198,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
         keywords: fichaKeywords.split(',').map(k => k.trim()),
         saved_at: new Date().toISOString()
       };
-      localStorage.setItem(STORAGE_DRAFT_KEY, JSON.stringify(draft));
+      if (draftKey) localStorage.setItem(draftKey, JSON.stringify(draft));
       setSaveDraftNotice(true);
       setTimeout(() => setSaveDraftNotice(false), 3000);
     } catch (_) {}
@@ -421,7 +422,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       const decision = await confirmProponentProfile(payload);
       if (decision.authorized) {
         // Limpiar borrador local
-        localStorage.removeItem(STORAGE_DRAFT_KEY);
+        if (draftKey) localStorage.removeItem(draftKey);
 
         const newCompanyData = {
           name: fichaName,
@@ -439,6 +440,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
           proponent_type: proponentType,
           rup_verified: false,
           ficha_verified: true,
+          has_secop_account: fichaHasSecopAccount,
           can_access_minima_cuantia: true,
           can_access_general_tenders: false,
           confirmed_at: decision.confirmed_at

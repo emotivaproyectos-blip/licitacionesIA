@@ -165,7 +165,7 @@ export async function ensureWompiWidgetLoaded(): Promise<boolean> {
  * Si el backend está temporalmente inactivo en local, calcula la firma de prueba para Sandbox.
  */
 export async function getIntegritySignature(
-  reference: str,
+  reference: string,
   amountInCents: number,
   currency: string = 'COP'
 ): Promise<string> {

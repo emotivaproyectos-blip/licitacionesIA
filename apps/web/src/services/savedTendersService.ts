@@ -23,10 +23,7 @@ export function getSavedTenders(userNit?: string): TenderDTO[] {
   if (typeof window === 'undefined' || !window.localStorage) return [];
   try {
     const key = getStorageKey(STORAGE_KEY_PREFIX, userNit);
-    let raw = localStorage.getItem(key);
-    if (!raw && userNit) {
-      raw = localStorage.getItem(`${STORAGE_KEY_PREFIX}default`);
-    }
+    const raw = localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];

@@ -9,6 +9,7 @@ import {
   Bell, 
   Sparkles, 
   FileSpreadsheet, 
+  FileText,
   Settings, 
   Headphones, 
   ChevronRight,
@@ -29,6 +30,7 @@ export interface DashboardSidebarProps {
   onOpenCompanyModal: () => void;
   onOpenSubModal: () => void;
   onOpenHistoryModal: () => void;
+  onOpenContractsModal: () => void;
   onOpenVaultModal: () => void;
   onOpenMarketIntelligence: () => void;
   onOpenEmailAlerts: () => void;
@@ -50,6 +52,7 @@ export function DashboardSidebar({
   onOpenCompanyModal,
   onOpenSubModal,
   onOpenHistoryModal,
+  onOpenContractsModal,
   onOpenVaultModal,
   onOpenMarketIntelligence,
   onOpenEmailAlerts,
@@ -81,6 +84,12 @@ export function DashboardSidebar({
       badge: applicationsCount > 0 ? applicationsCount : undefined,
       action: onOpenHistoryModal,
       active: activeNav === 'postulaciones'
+    },
+    {
+      key: 'contratos',
+      label: 'Contratos y cobros',
+      icon: FileText,
+      action: onOpenContractsModal,
     },
     {
       key: 'favoritos',
@@ -144,7 +153,7 @@ export function DashboardSidebar({
   };
 
   return (
-    <aside className="w-[230px] flex-shrink-0 bg-white dark:bg-[#111827] border-r border-[#E4EAF3] dark:border-slate-800 flex flex-col justify-between py-5 px-3.5 sticky top-0 h-screen z-40 select-none transition-colors">
+    <aside className="w-[230px] flex-shrink-0 bg-white dark:bg-[#111827] border-r border-[#E4EAF3] dark:border-slate-800 flex flex-col justify-between gap-4 overflow-y-auto py-5 px-3.5 sticky top-0 h-screen z-40 select-none transition-colors">
       
       {/* 1. SECCIÓN SUPERIOR: LOGO Y NAVEGACIÓN */}
       <div className="flex flex-col gap-6">
