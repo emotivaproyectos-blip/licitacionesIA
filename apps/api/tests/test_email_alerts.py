@@ -69,6 +69,21 @@ class DigestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(alert_worker.matching_invitations(detailed_profile, [good], self.now), [good])
         self.assertFalse(alert_worker.matching_invitations(self.recipient, [good], self.now + timedelta(hours=1)))
 
+    def test_email_includes_public_secop_link_and_exact_open_data_record(self):
+        direct = alert_worker.read_invitation(raw_invitation(), self.now)
+        record_only = alert_worker.read_invitation(raw_invitation(
+            id_del_proceso="CO1.REQ.456", urlproceso={"url": "https://example.invalid/?noticeUID=CO1.NTC.43"},
+        ), self.now)
+
+        html = alert_worker.email_payload(self.recipient, [direct, record_only], "alertas@example.invalid")["html"]
+
+        self.assertIn("noticeUID=CO1.NTC.42&amp;isFromPublicArea=True&amp;isModal=False", html)
+        self.assertIn(f'{alert_worker.SECOP_URL}?id_del_proceso=CO1.BDOS.123', html)
+        self.assertIn(f'{alert_worker.SECOP_URL}?id_del_proceso=CO1.REQ.456', html)
+        self.assertEqual(html.count("Abrir en SECOP II"), 1)
+        self.assertIn(f'<a href="{alert_worker.SECOP_SEARCH_URL}">Buscar en SECOP II</a>', html)
+        self.assertNotIn("noticeUID=CO1.NTC.43", html)
+
     async def test_provider_retry_keeps_payload_and_idempotency_key(self):
         invitation = alert_worker.read_invitation(raw_invitation(), self.now)
         store = {}

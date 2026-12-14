@@ -19,6 +19,7 @@ from app.modules.secop.gmail_sender import GmailSender, encode_message
 
 BOGOTA = ZoneInfo("America/Bogota")
 SECOP_URL = "https://www.datos.gov.co/resource/p6dx-8zbt.json"
+SECOP_SEARCH_URL = "https://community.secop.gov.co/Public/Tendering/ContractNoticeManagement/Index?currentLanguage=es-CO"
 RESEND_URL = "https://api.resend.com/emails"
 OFFER_PHASES = {"presentacion de oferta", "presentacion de ofertas", "fase de ofertas"}
 OPEN_STATES = {"publicado", "en proceso", "presentacion de oferta", "presentacion de ofertas", "abierto"}
@@ -61,7 +62,7 @@ class Invitation:
     code: str
     budget: str
     closes_at: datetime
-    url: str
+    url: str | None
 
 
 def read_invitation(row: dict, now: datetime) -> Invitation | None:
@@ -94,10 +95,12 @@ def read_invitation(row: dict, now: datetime) -> Invitation | None:
         notice = ""
     if not re.fullmatch(r"CO1\.NTC\.[0-9]+", notice):
         notice = process_id
+    url = None
     if re.fullmatch(r"CO1\.NTC\.[0-9]+", notice):
-        url = f"https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID={notice}"
-    else:
-        url = f"https://www.datos.gov.co/d/p6dx-8zbt?q={quote(process_id, safe='')}"
+        url = (
+            "https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index"
+            f"?noticeUID={notice}&isFromPublicArea=True&isModal=False"
+        )
 
     try:
         price = Decimal(str(row.get("precio_base", "0")))
@@ -155,8 +158,13 @@ def email_payload(subscription: dict, invitations: list[Invitation], sender: str
         f"<li><strong>{escape(tender.title)}</strong><br>"
         f"{escape(tender.entity)} · {escape(tender.department)} · UNSPSC {escape(tender.code)}<br>"
         f"{escape(tender.process_number)} · {escape(tender.budget)}<br>"
-        f"Cierre: {tender.closes_at:%d/%m/%Y %H:%M} (Colombia) · "
-        f'<a href="{escape(tender.url, quote=True)}">Ver en SECOP</a></li>'
+        f"Cierre: {tender.closes_at:%d/%m/%Y %H:%M} (Colombia)<br>"
+        + (
+            f'<a href="{escape(tender.url, quote=True)}">Abrir en SECOP II</a>' if tender.url
+            else f'<a href="{SECOP_SEARCH_URL}">Buscar en SECOP II</a>'
+        )
+        + f' · <a href="{SECOP_URL}?id_del_proceso={quote(tender.process_id, safe="")}">'
+        "Ver registro en Datos Abiertos</a></li>"
         for tender in invitations[:EMAIL_ITEM_LIMIT]
     )
     limit_note = f"<p>Se muestran las {EMAIL_ITEM_LIMIT} invitaciones con cierre más próximo.</p>" if total > EMAIL_ITEM_LIMIT else ""
@@ -164,7 +172,8 @@ def email_payload(subscription: dict, invitations: list[Invitation], sender: str
         "from": sender, "to": [subscription["email"]],
         "subject": f"LicitIA · Mínima cuantía · {total} {'invitación abierta' if total == 1 else 'invitaciones abiertas'}",
         "html": f"<h1>Mínima cuantía</h1><p>Invitaciones para {escape(subscription['company_name'])} según los departamentos y rubros configurados.</p>"
-                f"{limit_note}<ul>{details}</ul><p>Confirma el cronograma en SECOP antes de presentar una oferta. "
+                f"{limit_note}<ul>{details}</ul><p>SECOP II puede pedirte marcar «No soy un robot». "
+                "Confirma el cronograma en SECOP II antes de presentar una oferta. "
                 "Puedes pausar el resumen desde Alertas en LicitIA.</p>",
     }
 
