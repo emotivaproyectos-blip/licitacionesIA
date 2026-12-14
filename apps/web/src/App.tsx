@@ -73,7 +73,6 @@ import { CompanyVaultModal } from './components/CompanyVaultModal';
 import { PlanGateModal, GateFeatureType } from './components/PlanGateModal';
 import { ConsortiumSimulatorModal } from './components/ConsortiumSimulatorModal';
 import { MarketIntelligenceModal } from './components/MarketIntelligenceModal';
-import { CitationViewerModal, RequirementCitation } from './components/CitationViewerModal';
 import { EmailAlertsModal } from './components/EmailAlertsModal';
 import { SupportHelpModal } from './components/SupportHelpModal';
 import { SimilarTendersDeck } from './components/SimilarTendersDeck';
@@ -168,8 +167,8 @@ interface EvaluatedTender extends TenderDTO {
   compatibility_score: number;
   verdict: 'RECOMMENDED' | 'RISKY' | 'NOT_RECOMMENDED';
   financial_compliance: {
-    liquidity: { value: number; required: number; passes: boolean; gap: number; citation: RequirementCitation };
-    debt: { value: number; max_allowed: number; passes: boolean; gap: number; citation: RequirementCitation };
+    liquidity: { value: number; required: number; passes: boolean; gap: number };
+    debt: { value: number; max_allowed: number; passes: boolean; gap: number };
   };
   experience_compliance: {
     smmlv_accumulated: number;
@@ -178,8 +177,6 @@ interface EvaluatedTender extends TenderDTO {
     unspsc_missing: string[];
     passes: boolean;
     smmlv_gap: number;
-    citation: RequirementCitation;
-    unspsc_citation: RequirementCitation;
   };
   executive_summary: string;
   reasons: string[];
@@ -408,8 +405,6 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   const [contractsView, setContractsView] = useState<{ application?: ApplicationRecord } | null>(null);
   const [isCompanyVaultOpen, setIsCompanyVaultOpen] = useState(false);
   const [isMarketIntelligenceOpen, setIsMarketIntelligenceOpen] = useState(false);
-  const [activeCitation, setActiveCitation] = useState<RequirementCitation | null>(null);
-  const [isCitationModalOpen, setIsCitationModalOpen] = useState(false);
   const [isEmailAlertsOpen, setIsEmailAlertsOpen] = useState(false);
   const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
   const [vaultDocs, setVaultDocs] = useState<VaultDocument[]>(() => loadCompanyVault(company.nit, accountId));
@@ -913,65 +908,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           : `Se recomienda conformar una Unión Temporal o Consorcio con un socio estratégico que aporte la experiencia técnica o financiera faltante.`;
       }
 
-      // Generación de Citas y Fuentes Oficiales Verificables de Pliego
-      const basePageOffset = Math.abs((t.id || t.secop_id || 'pliego').split('').reduce((acc, c) => acc + c.charCodeAt(0), 0) % 7);
-      
-      const liquidityCitation: RequirementCitation = {
-        title: "Índice de Liquidez Corriente",
-        criterion: "Capacidad Financiera",
-        document: "Pliego de Condiciones Definitivo.pdf",
-        chapter: "Capítulo 3: Capacidad Financiera y Organizacional",
-        numeral: "Numeral 3.2.1 - Indicador de Liquidez",
-        page: 14 + basePageOffset,
-        snippet: `El proponente singular o cada uno de los integrantes de la estructura plural deberá acreditar un Índice de Liquidez (Activo Corriente / Pasivo Corriente) igual o superior a ${minLiquidity.toFixed(2)} veces, verificado en el Registro Único de Proponentes (RUP).`,
-        verifiedLegalBasis: "Decreto 1082 de 2015 Art. 2.2.1.1.1.5.3 y Manual para la determinación y verificación de la capacidad financiera y organizacional de CCE.",
-        processNumber: t.process_number || t.secop_id,
-        entityName: t.entity_name,
-        secopUrl: t.process_url
-      };
-
-      const debtCitation: RequirementCitation = {
-        title: "Nivel de Endeudamiento Máximo",
-        criterion: "Capacidad Financiera",
-        document: "Pliego de Condiciones Definitivo.pdf",
-        chapter: "Capítulo 3: Capacidad Financiera y Organizacional",
-        numeral: "Numeral 3.2.2 - Límite de Endeudamiento",
-        page: 15 + basePageOffset,
-        snippet: `El nivel de endeudamiento del proponente (Pasivo Total / Activo Total * 100) no podrá superar el ${(maxDebt * 100).toFixed(0)}% según balance general oficial reportado en el Certificado RUP con corte al año fiscal inmediatamente anterior.`,
-        verifiedLegalBasis: "Decreto 1082 de 2015 y Circulares de Selección Objetiva de Colombia Compra Eficiente.",
-        processNumber: t.process_number || t.secop_id,
-        entityName: t.entity_name,
-        secopUrl: t.process_url
-      };
-
-      const experienceCitation: RequirementCitation = {
-        title: "Experiencia Acreditada en Salarios Mínimos",
-        criterion: "Experiencia RUP Habilitante",
-        document: "Pliego de Condiciones Definitivo.pdf",
-        chapter: "Capítulo 4: Factores de Habilitación Técnica",
-        numeral: "Numeral 4.1.1 - Experiencia en SMMLV",
-        page: 22 + basePageOffset,
-        snippet: `El proponente deberá acreditar contratos terminados y en firme en el RUP cuya sumatoria de valor liquidado sea igual o superior a ${minSmmlv} SMMLV a la fecha de radicación de la oferta.`,
-        verifiedLegalBasis: "Ley 1150 de 2007 Art. 5 y Decreto 1082 de 2015 Art. 2.2.1.1.1.5.2.",
-        processNumber: t.process_number || t.secop_id,
-        entityName: t.entity_name,
-        secopUrl: t.process_url
-      };
-
-      const unspscCitation: RequirementCitation = {
-        title: "Clasificación Clasificador UNSPSC",
-        criterion: "Clasificación RUP Requerida",
-        document: "Pliego de Condiciones Definitivo.pdf",
-        chapter: "Capítulo 4: Factores de Habilitación Técnica",
-        numeral: "Numeral 4.1.2 - Códigos de Bienes y Servicios",
-        page: 24 + basePageOffset,
-        snippet: `Los contratos aportados deberán estar clasificados en los siguientes códigos del Clasificador de Bienes y Servicios UNSPSC: [${reqUnspsc.join(', ')}].`,
-        verifiedLegalBasis: "Guía para la codificación de bienes y servicios de Colombia Compra Eficiente.",
-        processNumber: t.process_number || t.secop_id,
-        entityName: t.entity_name,
-        secopUrl: t.process_url
-      };
-
       return {
         ...t,
         compatibility_score: score,
@@ -981,15 +917,13 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
             value: liquidityRatio, 
             required: minLiquidity, 
             passes: liquidityPasses,
-            gap: Math.max(0, minLiquidity - liquidityRatio),
-            citation: liquidityCitation
+            gap: Math.max(0, minLiquidity - liquidityRatio)
           },
           debt: { 
             value: debtRatio, 
             max_allowed: maxDebt, 
             passes: debtPasses,
-            gap: Math.max(0, debtRatio - maxDebt),
-            citation: debtCitation
+            gap: Math.max(0, debtRatio - maxDebt)
           }
         },
         experience_compliance: {
@@ -998,9 +932,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           unspsc_matched: unspscEval.matchedCodes,
           unspsc_missing: unspscEval.missingCodes,
           passes: experiencePasses && unspscEval.passes,
-          smmlv_gap: Math.max(0, minSmmlv - company.smmlv_experience),
-          citation: experienceCitation,
-          unspsc_citation: unspscCitation
+          smmlv_gap: Math.max(0, minSmmlv - company.smmlv_experience)
         },
         executive_summary,
         reasons,
@@ -1753,10 +1685,9 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         onSelectSimilarTender={handleSelectTender}
         savedTenderIds={savedTenderIds}
         formatFriendlyDate={formatFriendlyDate}
-        onOpenCitation={(citation) => {
-          setActiveCitation(citation);
-          setIsCitationModalOpen(true);
-        }}
+        accountId={accountId}
+        vaultDocs={vaultDocs}
+        onOpenVault={() => setIsCompanyVaultOpen(true)}
       />
 
       {/* MODAL DE PREVISUALIZACIÓN Y DESCARGA REAL DEL EXPEDIENTE */}
@@ -2199,13 +2130,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         onClose={() => setIsMarketIntelligenceOpen(false)}
         companyUnspsc={company.unspsc_codes}
         companyName={company.name}
-      />
-
-      {/* MODAL AUDITORÍA DE CITAS Y FUENTES OFICIALES DE PLIEGOS */}
-      <CitationViewerModal
-        isOpen={isCitationModalOpen}
-        onClose={() => setIsCitationModalOpen(false)}
-        citation={activeCitation}
       />
 
       {account && <EmailAlertsModal

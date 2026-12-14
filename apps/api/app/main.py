@@ -27,6 +27,7 @@ from app.modules.documents.rup_extractor import RUPExtractorService, ExtractedRu
 from app.modules.documents.upload_limits import (
     LimitedRequestBody, MAX_EXTRACTED_TEXT, UPLOAD_BODY_LIMIT, process_document_upload,
 )
+from app.modules.documents.tender_diagnosis import DIAGNOSIS_BODY_LIMIT, router as tender_diagnosis_router
 from app.modules.documents.proponent_profile import (
     create_proponent_docx_template,
     ProponentAuthorizationService,
@@ -45,6 +46,7 @@ app = FastAPI(
 # 0. Incluir Rutas de Pagos y Suscripciones Wompi
 app.include_router(payments_router)
 app.include_router(alert_router)
+app.include_router(tender_diagnosis_router)
 
 
 # 1. Compresión de red GZip (reduce entre 70% y 85% el payload JSON)
@@ -53,6 +55,7 @@ app.add_middleware(LimitedRequestBody, limits={
     "/api/v1/chat/tender-query": 64 * 1024,
     "/api/v1/tenders/evaluate": 8 * 1024,
     "/api/v1/secop/audit-documents": 64 * 1024,
+    "/api/v1/secop/tender-diagnosis": DIAGNOSIS_BODY_LIMIT,
     "/api/v1/rup/extract": 1024 * 1024,
     "/api/v1/rup/upload-extract": UPLOAD_BODY_LIMIT,
     "/api/v1/proponent-profile/upload-extract": UPLOAD_BODY_LIMIT,
@@ -70,6 +73,7 @@ app.add_middleware(
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "https://emotiva-licitia-api.onrender.com",
+        "https://emotiva-licitia-web.onrender.com",
     ],
     allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=True,

@@ -52,9 +52,18 @@ class GeminiProvider(BaseLLMProvider):
             "contents": [{"parts": [{"text": f"{instruction}{prompt}"}]}],
             "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048},
         }
+        if kwargs.get("json_output"):
+            payload["contents"] = [{"parts": [{"text": prompt}]}]
+            if system_prompt:
+                payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+            payload["generationConfig"] = {
+                "temperature": 0,
+                "maxOutputTokens": 8192,
+                "responseMimeType": "application/json",
+            }
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=45.0 if kwargs.get("json_output") else 30.0) as client:
                 response = await client.post(
                     url,
                     headers={"x-goog-api-key": key},
@@ -62,15 +71,20 @@ class GeminiProvider(BaseLLMProvider):
                 )
             response.raise_for_status()
             data = response.json()
-            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            content = "".join(part.get("text", "") for part in parts).strip()
+            candidate = next(iter(data.get("candidates") or []), {})
+            parts = candidate.get("content", {}).get("parts", [])
+            content = "".join(part.get("text", "") for part in parts if not part.get("thought")).strip()
             if not content:
                 raise RuntimeError("Gemini no devolvió contenido utilizable.")
+            token_counts = {
+                key: value for key, value in (data.get("usageMetadata") or {}).items()
+                if type(value) is int
+            }
             return AIResponse(
                 content=content,
                 model_used=self.model_name,
                 provider="google",
-                token_usage=data.get("usageMetadata", {}),
+                token_usage=token_counts,
             )
         except httpx.HTTPStatusError as exc:
             raise RuntimeError(

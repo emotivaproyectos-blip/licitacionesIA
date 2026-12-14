@@ -1,37 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  X, 
-  Check,
-  ExternalLink, 
-  Copy, 
-  Bookmark, 
-  CheckCircle2, 
-  AlertTriangle, 
-  XCircle, 
-  Calendar, 
-  Clock, 
-  DollarSign, 
-  Building2, 
-  FileText, 
-  SendHorizontal, 
-  ArrowRight, 
-  FileSpreadsheet, 
-  Bot, 
-  CheckSquare, 
-  Radio, 
-  AlertCircle, 
-  Users, 
-  Sparkles, 
-  Lock, 
-  Send,
-  Loader2,
-  FileCheck,
-  ShieldCheck,
-  Zap,
-  Layers,
-  ChevronRight,
-  TrendingUp,
-  Tag
+import {
+  X, ExternalLink, Copy, Bookmark, CheckCircle2, Calendar, Clock, Building2, FileText, SendHorizontal, ArrowRight, FileSpreadsheet, Bot, CheckSquare, Radio, Users, Sparkles, Lock, Send, Loader2, FileCheck, Zap, TrendingUp, Tag,
 } from 'lucide-react';
 import { formatCOP, getModalitySemanticBadge } from './tenderCategories';
 import { SimilarTendersDeck } from '../SimilarTendersDeck';
@@ -42,7 +11,8 @@ import {
   formatProcurementDescription, 
   formatEntityName 
 } from '../../lib/procurementTextFormatter';
-import { RequirementCitation } from '../CitationViewerModal';
+import { TenderDiagnosisPanel } from '../TenderDiagnosisPanel';
+import type { VaultDocument } from '../../services/companyVaultService';
 
 export interface TenderDetailDrawerProps {
   tender: any | null;
@@ -57,7 +27,9 @@ export interface TenderDetailDrawerProps {
   onOpenSubmissionWizard: () => void;
   onOpenHistory: () => void;
   onOpenConsortium: () => void;
-  onOpenCitation?: (citation: RequirementCitation) => void;
+  accountId?: string;
+  vaultDocs: VaultDocument[];
+  onOpenVault: () => void;
   selectedSubmission?: any;
   queryHistory: Array<{ sender: 'user' | 'system'; text: string }>;
   queryMessage: string;
@@ -84,7 +56,9 @@ export function TenderDetailDrawer({
   onOpenSubmissionWizard,
   onOpenHistory,
   onOpenConsortium,
-  onOpenCitation,
+  accountId,
+  vaultDocs,
+  onOpenVault,
   selectedSubmission,
   queryHistory,
   queryMessage,
@@ -110,7 +84,7 @@ export function TenderDetailDrawer({
     return `$${budget.toLocaleString('es-CO')} COP`;
   };
 
-  // Al cambiar de licitación, abrir por defecto la pestaña de Matriz & Diagnóstico
+  // Al cambiar de licitación, abrir por defecto la pestaña de diagnóstico
   useEffect(() => {
     if (tender) {
       setActiveTab('matriz');
@@ -145,7 +119,7 @@ export function TenderDetailDrawer({
     tender.is_minima_cuantia
   );
 
-  const score = typeof tender.compatibility_score === 'number' ? tender.compatibility_score : 75;
+  const score = typeof tender.compatibility_score === 'number' ? tender.compatibility_score : null;
   const rupExempt = getRupExemptModality(tender);
 
   return (
@@ -504,11 +478,11 @@ export function TenderDetailDrawer({
             </div>
 
             <div>
-              <span className="text-[10px] text-[#64748B] uppercase font-bold block">{rupExempt ? 'Compatibilidad preliminar' : 'Compatibilidad RUP'}</span>
+              <span className="text-[10px] text-[#64748B] uppercase font-bold block">Afinidad estimada</span>
               <span className={`font-bold inline-flex items-center gap-1 ${
-                score >= 80 ? 'text-emerald-600' : score >= 50 ? 'text-amber-600' : 'text-rose-600'
+                score === null ? 'text-slate-500' : score >= 80 ? 'text-emerald-600' : score >= 50 ? 'text-amber-600' : 'text-rose-600'
               }`}>
-                {score}% Match
+                {score === null ? 'Sin estimación' : `${score}%`}
               </span>
             </div>
           </div>
@@ -592,10 +566,7 @@ export function TenderDetailDrawer({
             }`}
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>Matriz & Diagnóstico</span>
-            <span className="px-2 py-0.5 bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300 text-[10px] font-bold rounded-full">
-              {rupExempt ? 'Diagnóstico' : 'RUP'}
-            </span>
+            <span>Diagnóstico del pliego</span>
           </button>
 
           <button
@@ -728,545 +699,39 @@ export function TenderDetailDrawer({
           )}
 
           {/* PESTAÑA: MATRIZ & DIAGNÓSTICO RUP */}
-          {activeTab === 'matriz' && rupExempt && (
-            <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-sm dark:border-slate-800 dark:bg-slate-900">
-              <h3 className="font-bold">RUP · No aplica</h3>
-              <p>{rupExempt === 'contratacion_directa' ? 'Contratación directa' : 'Mínima cuantía'}. Consulta los documentos de la convocatoria para verificar cómo acreditar los requisitos aplicables.</p>
-              {Boolean(tender.missing_requirements?.length) && (
-                <ul className="list-disc space-y-1 pl-5">
-                  {tender.missing_requirements.filter((item: string) => !isRupCertificate(item)).map((item: string) => <li key={item}>{item}</li>)}
-                </ul>
-              )}
+          <div hidden={activeTab !== 'matriz'} className="space-y-4">
+            <TenderDiagnosisPanel
+              key={JSON.stringify([accountId, company.nit, tender.source_platform, tender.id, tender.process_number])}
+              companyNit={company.nit}
+              accountId={accountId}
+              vaultDocs={vaultDocs}
+              processUrl={tender.process_url}
+              processNumber={tender.process_number || tender.secop_id || ''}
+              rupExempt={Boolean(rupExempt)}
+              onOpenVault={onOpenVault}
+            />
+            {!rupExempt && <button type="button"
+              onClick={() => planLimits.hasAdvancedConsortium ? onOpenConsortium() : onTriggerPlanGate('advanced_consortium')}
+              className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold dark:border-slate-800">
+              <Users className="h-4 w-4" /> Simular consorcio o unión temporal
+              {!planLimits.hasAdvancedConsortium && <Lock className="h-3.5 w-3.5" />}
+            </button>}
+          </div>
+
+          {activeTab === 'documentos' && (
+            <section className="space-y-4 rounded-xl border border-slate-200 p-4 text-sm dark:border-slate-800">
+              <h3 className="font-bold">Documentos orientativos para preparar la oferta</h3>
+              <p className="text-slate-600 dark:text-slate-300">Consulta el diagnóstico del pliego para ver las exigencias y sus citas.</p>
+              <ul className="list-disc space-y-2 pl-5">
+                {(tender.required_documents ?? []).filter((item: string) => !rupExempt || !isRupCertificate(item))
+                  .map((item: string) => <li key={item}>{item}</li>)}
+              </ul>
+              <button type="button" onClick={onOpenDossier}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-3 py-2 font-semibold text-white">
+                <FileCheck className="h-4 w-4" /> Preparar expediente
+              </button>
             </section>
           )}
-          {activeTab === 'matriz' && !rupExempt && (() => {
-            const basePageOffset = Math.abs(
-              (tender.id || tender.secop_id || 'pliego')
-                .split('')
-                .reduce((acc: number, c: string) => acc + c.charCodeAt(0), 0) % 7
-            );
-
-            // 1. LIQUIDEZ
-            const rawLiquidity = tender.financial_compliance?.liquidity;
-            const companyCurrentAssets = Number(company?.current_assets) || 0;
-            const companyCurrentLiabilities = Number(company?.current_liabilities) || 1;
-            const fallbackLiquidityValue = companyCurrentLiabilities > 0 
-              ? companyCurrentAssets / companyCurrentLiabilities 
-              : 1.86;
-            const liquidityRequired = rawLiquidity?.required ?? 1.5;
-            const liquidityValue = rawLiquidity?.value ?? fallbackLiquidityValue;
-            const liquidityPasses = rawLiquidity?.passes ?? (liquidityValue >= liquidityRequired);
-            const liquidityGap = rawLiquidity?.gap ?? Math.max(0, liquidityRequired - liquidityValue);
-            const liquidityCitation: RequirementCitation = rawLiquidity?.citation || {
-              title: "Índice de Liquidez Corriente",
-              criterion: "Capacidad Financiera",
-              document: "Pliego de Condiciones Definitivo.pdf",
-              chapter: "Capítulo 3: Capacidad Financiera y Organizacional",
-              numeral: "Numeral 3.2.1 - Indicador de Liquidez",
-              page: 14 + basePageOffset,
-              snippet: `El proponente singular o cada uno de los integrantes de la estructura plural deberá acreditar un Índice de Liquidez (Activo Corriente / Pasivo Corriente) igual o superior a ${liquidityRequired.toFixed(2)} veces, verificado en el Registro Único de Proponentes (RUP).`,
-              verifiedLegalBasis: "Decreto 1082 de 2015 Art. 2.2.1.1.1.5.3 y Manual para la determinación y verificación de la capacidad financiera y organizacional de Colombia Compra Eficiente.",
-              processNumber: tender.process_number || tender.secop_id,
-              entityName: tender.entity_name,
-              secopUrl: tender.process_url
-            };
-
-            // 2. ENDEUDAMIENTO
-            const rawDebt = tender.financial_compliance?.debt;
-            const companyTotalAssets = Number(company?.total_assets) || 0;
-            const companyTotalLiabilities = Number(company?.total_liabilities) || 0;
-            const fallbackDebtValue = companyTotalAssets > 0 
-              ? companyTotalLiabilities / companyTotalAssets 
-              : 0.506;
-            const debtMaxAllowed = rawDebt?.max_allowed ?? 0.5;
-            const debtValue = rawDebt?.value ?? fallbackDebtValue;
-            const debtPasses = rawDebt?.passes ?? (debtValue <= debtMaxAllowed);
-            const debtGap = rawDebt?.gap ?? Math.max(0, debtValue - debtMaxAllowed);
-            const debtCitation: RequirementCitation = rawDebt?.citation || {
-              title: "Nivel de Endeudamiento Máximo",
-              criterion: "Capacidad Financiera",
-              document: "Pliego de Condiciones Definitivo.pdf",
-              chapter: "Capítulo 3: Capacidad Financiera y Organizacional",
-              numeral: "Numeral 3.2.2 - Límite de Endeudamiento",
-              page: 15 + basePageOffset,
-              snippet: `El nivel de endeudamiento del proponente (Pasivo Total / Activo Total * 100) no podrá superar el ${(debtMaxAllowed * 100).toFixed(0)}% según balance general oficial reportado en el Certificado RUP con corte al año fiscal inmediatamente anterior.`,
-              verifiedLegalBasis: "Decreto 1082 de 2015 y Circulares de Selección Objetiva de Colombia Compra Eficiente.",
-              processNumber: tender.process_number || tender.secop_id,
-              entityName: tender.entity_name,
-              secopUrl: tender.process_url
-            };
-
-            // 3. EXPERIENCIA SMMLV
-            const rawExperience = tender.experience_compliance;
-            const smmlvRequired = rawExperience?.smmlv_required ?? 100;
-            const smmlvAccumulated = rawExperience?.smmlv_accumulated ?? (Number(company?.smmlv_experience) || 0);
-            const experiencePasses = rawExperience?.passes ?? (smmlvAccumulated >= smmlvRequired);
-            const smmlvGap = rawExperience?.smmlv_gap ?? Math.max(0, smmlvRequired - smmlvAccumulated);
-            const experienceCitation: RequirementCitation = rawExperience?.citation || {
-              title: "Experiencia Acreditada en Salarios Mínimos",
-              criterion: "Experiencia RUP Habilitante",
-              document: "Pliego de Condiciones Definitivo.pdf",
-              chapter: "Capítulo 4: Factores de Habilitación Técnica",
-              numeral: "Numeral 4.1.1 - Experiencia en SMMLV",
-              page: 22 + basePageOffset,
-              snippet: `El proponente deberá acreditar contratos terminados y en firme en el RUP cuya sumatoria de valor liquidado sea igual o superior a ${smmlvRequired} SMMLV a la fecha de radicación de la oferta.`,
-              verifiedLegalBasis: "Ley 1150 de 2007 Art. 5 y Decreto 1082 de 2015 Art. 2.2.1.1.1.5.2.",
-              processNumber: tender.process_number || tender.secop_id,
-              entityName: tender.entity_name,
-              secopUrl: tender.process_url
-            };
-
-            // 4. UNSPSC
-            const requiredUnspscList = (tender.required_unspsc && tender.required_unspsc.length > 0)
-              ? tender.required_unspsc
-              : (tender.unspsc_codes && tender.unspsc_codes.length > 0)
-                ? tender.unspsc_codes
-                : ['80101500'];
-            const unspscMatched = rawExperience?.unspsc_matched || [];
-            const unspscPasses = unspscMatched.length > 0;
-            const unspscCitation: RequirementCitation = rawExperience?.unspsc_citation || {
-              title: "Clasificación Clasificador UNSPSC",
-              criterion: "Clasificación RUP Requerida",
-              document: "Pliego de Condiciones Definitivo.pdf",
-              chapter: "Capítulo 4: Factores de Habilitación Técnica",
-              numeral: "Numeral 4.1.2 - Códigos de Bienes y Servicios",
-              page: 24 + basePageOffset,
-              snippet: `Los contratos aportados deberán estar clasificados en los siguientes códigos del Clasificador de Bienes y Servicios UNSPSC: [${requiredUnspscList.join(', ')}].`,
-              verifiedLegalBasis: "Guía para la codificación de bienes y servicios de Colombia Compra Eficiente.",
-              processNumber: tender.process_number || tender.secop_id,
-              entityName: tender.entity_name,
-              secopUrl: tender.process_url
-            };
-
-            // Requerimientos faltantes / Brechas
-            let missingList: string[] = [];
-            if (tender.missing_requirements && tender.missing_requirements.length > 0) {
-              missingList = tender.missing_requirements;
-            } else {
-              if (!debtPasses) {
-                missingList.push(`Nivel de Endeudamiento: Tu endeudamiento es ${(debtValue * 100).toFixed(1)}%. Supera el tope de ${(debtMaxAllowed * 100).toFixed(0)}% por un margen de ${(debtGap * 100).toFixed(1)}%.`);
-              }
-              if (!experiencePasses) {
-                missingList.push(`Experiencia RUP en SMMLV: Tienes ${smmlvAccumulated} SMMLV. Te faltan ${smmlvGap.toFixed(1)} SMMLV en contratos ejecutados para alcanzar los ${smmlvRequired} SMMLV solicitados.`);
-              }
-              if (!unspscPasses) {
-                missingList.push(`Códigos UNSPSC en RUP: No registras la clasificación ${requiredUnspscList.join(', ')} requerida para este objeto contractual.`);
-              }
-              if (!liquidityPasses) {
-                missingList.push(`Índice de Liquidez: Tu liquidez actual es ${liquidityValue.toFixed(2)}. Falta un margen de ${liquidityGap.toFixed(2)} para el mínimo de ${liquidityRequired.toFixed(2)}.`);
-              }
-            }
-
-            return (
-              <div className="space-y-6 text-xs">
-                
-                {/* 1. TARJETA DE ALERTA: FALTANTES CRÍTICOS / BRECHAS */}
-                {missingList.length > 0 ? (
-                  <div className={`p-4 sm:p-5 rounded-2xl border space-y-4 ${
-                    score >= 50 
-                      ? 'bg-amber-50/50 border-amber-200 dark:bg-amber-950/20 dark:border-amber-800/60' 
-                      : 'bg-rose-50/50 border-rose-200 dark:bg-rose-950/20 dark:border-rose-900/60'
-                  }`}>
-                    {/* Título de la alerta */}
-                    <div className={`flex items-center gap-2 font-bold text-xs uppercase tracking-wider ${
-                      score >= 50 ? 'text-amber-800 dark:text-amber-400' : 'text-rose-800 dark:text-rose-400'
-                    }`}>
-                      <AlertCircle className="w-4 h-4 flex-shrink-0" />
-                      <span>
-                        {score >= 50 
-                          ? `FALTANTES PARA ALCANZAR EL 100% DE MATCH (${score}% MATCH)` 
-                          : `FALTANTES CRÍTICOS DE HABILITACIÓN (${score}% MATCH)`}
-                      </span>
-                    </div>
-
-                    {/* Tarjetas individuales de requerimientos faltantes */}
-                    <div className="space-y-2">
-                      {missingList.map((req: string, idx: number) => (
-                        <div 
-                          key={idx} 
-                          className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-slate-800 dark:text-slate-200 text-xs shadow-xs flex items-start gap-2.5"
-                        >
-                          <span className={`font-bold text-base leading-none mt-0.5 ${
-                            score >= 50 ? 'text-amber-500' : 'text-rose-500'
-                          }`}>•</span>
-                          <span className="leading-relaxed font-normal">{req}</span>
-                        </div>
-                      ))}
-                    </div>
-
-                    {/* Estrategia Sugerida */}
-                    <div className="pt-3 border-t border-slate-200/80 dark:border-slate-800 text-xs space-y-1.5">
-                      <p className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                        <Users className="w-4 h-4 text-blue-600 dark:text-blue-400" /> Estrategia Sugerida para Postularse:
-                      </p>
-                      <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                        {tender.strategy_recommendation || 'Se recomienda conformar una Unión Temporal o Consorcio con un socio estratégico que aporte la experiencia técnica o financiera faltante.'}
-                      </p>
-
-                      {planLimits.hasAdvancedConsortium ? (
-                        <div className="mt-2.5 p-3 rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 text-xs text-purple-900 dark:text-purple-200 flex items-center justify-between">
-                          <div className="flex items-center gap-2">
-                            <Sparkles className="w-4 h-4 text-purple-600 flex-shrink-0" />
-                            <span className="font-semibold">Simulador de Consorcios Activo (Enterprise): Proporción recomendada para sumar experiencia SMMLV</span>
-                          </div>
-                          <button 
-                            type="button" 
-                            onClick={onOpenConsortium} 
-                            className="px-3 py-1 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-lg text-xs"
-                          >
-                            Abrir Simulador
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onTriggerPlanGate('advanced_consortium')}
-                          className="mt-1 text-xs font-semibold text-purple-600 dark:text-purple-400 hover:underline flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Sparkles className="w-3.5 h-3.5 text-purple-500" />
-                          <span>Ver Recomendación Avanzada de Consorcios & Porcentajes (Plan Enterprise 🔒)</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 dark:bg-emerald-950/20 dark:border-emerald-800 flex items-center gap-2.5">
-                    <CheckCircle2 className="w-5 h-5 text-emerald-600" />
-                    <div>
-                      <p className="font-bold">¡Tu empresa cumple con el 100% de los requisitos habilitantes!</p>
-                      <p className="text-[11px] text-emerald-700">Ratios financieros, experiencia SMMLV y códigos UNSPSC están acreditados.</p>
-                    </div>
-                  </div>
-                )}
-
-                {/* 2. MATRIZ COMPARATIVA FORMAL */}
-                <div className="space-y-3">
-                  <h3 className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider">
-                    Matriz Comparativa: {company?.name || 'Mi Empresa'} vs Requisitos Oficiales
-                  </h3>
-
-                  <div className="border border-slate-200/80 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs bg-white dark:bg-[#111827]">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-[#F8FAFC] dark:bg-slate-900 border-b border-[#E4EAF3] dark:border-slate-800 text-[10.5px] uppercase font-bold text-[#64748B] dark:text-slate-400 tracking-wider">
-                          <tr>
-                            <th className="py-3.5 px-4 whitespace-nowrap">Criterio de Evaluación</th>
-                            <th className="py-3.5 px-4 whitespace-nowrap">Requisito Exigido</th>
-                            <th className="py-3.5 px-4 whitespace-nowrap">Acreditación Empresa</th>
-                            <th className="py-3.5 px-4 whitespace-nowrap">Estado & Faltantes</th>
-                            <th className="py-3.5 px-4 whitespace-nowrap">Fuente Oficial en Pliego</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                          {/* 1. ÍNDICE DE LIQUIDEZ */}
-                          <tr className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
-                            <td className="py-4 px-4 font-semibold text-slate-800 dark:text-slate-200">
-                              Índice de Liquidez
-                            </td>
-                            <td className="py-4 px-4 text-slate-600 dark:text-slate-400 font-mono">
-                              &ge; {liquidityRequired.toFixed(2)}
-                            </td>
-                            <td className="py-4 px-4 font-bold text-slate-900 dark:text-white font-mono">
-                              {liquidityValue.toFixed(2)}
-                            </td>
-                            <td className="py-4 px-4">
-                              {liquidityPasses ? (
-                                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-600 dark:text-emerald-400">
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                  <span>Cumple</span>
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-400">
-                                  <X className="w-3.5 h-3.5 text-rose-500" />
-                                  <span>Falta Margen de {liquidityGap.toFixed(2)}</span>
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-4 px-4">
-                              <button
-                                type="button"
-                                onClick={() => onOpenCitation?.(liquidityCitation)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-semibold transition-all cursor-pointer shadow-2xs group"
-                                title="Haz clic para auditar la página y el texto legal del pliego"
-                              >
-                                <FileText className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition-transform" />
-                                <span>Pág. {liquidityCitation.page} · {liquidityCitation.numeral}</span>
-                              </button>
-                            </td>
-                          </tr>
-
-                          {/* 2. ÍNDICE DE ENDEUDAMIENTO */}
-                          <tr className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
-                            <td className="py-4 px-4 font-semibold text-slate-800 dark:text-slate-200">
-                              Índice de Endeudamiento
-                            </td>
-                            <td className="py-4 px-4 text-slate-600 dark:text-slate-400 font-mono">
-                              &le; {(debtMaxAllowed * 100).toFixed(0)}%
-                            </td>
-                            <td className="py-4 px-4 font-bold text-slate-900 dark:text-white font-mono">
-                              {(debtValue * 100).toFixed(1)}%
-                            </td>
-                            <td className="py-4 px-4">
-                              {debtPasses ? (
-                                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-600 dark:text-emerald-400">
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                  <span>Cumple</span>
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-400">
-                                  <X className="w-3.5 h-3.5 text-rose-500" />
-                                  <span>Excede por {(debtGap * 100).toFixed(1)}%</span>
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-4 px-4">
-                              <button
-                                type="button"
-                                onClick={() => onOpenCitation?.(debtCitation)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-semibold transition-all cursor-pointer shadow-2xs group"
-                                title="Haz clic para auditar la página y el texto legal del pliego"
-                              >
-                                <FileText className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition-transform" />
-                                <span>Pág. {debtCitation.page} · {debtCitation.numeral}</span>
-                              </button>
-                            </td>
-                          </tr>
-
-                          {/* 3. EXPERIENCIA RUP (SMMLV) */}
-                          <tr className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
-                            <td className="py-4 px-4 font-semibold text-slate-800 dark:text-slate-200">
-                              Experiencia RUP (SMMLV)
-                            </td>
-                            <td className="py-4 px-4 text-slate-600 dark:text-slate-400 font-mono">
-                              {smmlvRequired} SMMLV
-                            </td>
-                            <td className="py-4 px-4 font-bold text-slate-900 dark:text-white font-mono">
-                              {smmlvAccumulated} SMMLV
-                            </td>
-                            <td className="py-4 px-4">
-                              {experiencePasses ? (
-                                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-600 dark:text-emerald-400">
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                  <span>Cumple</span>
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1.5 font-semibold text-amber-600 dark:text-amber-400">
-                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
-                                  <span>Faltan {smmlvGap.toFixed(1)} SMMLV</span>
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-4 px-4">
-                              <button
-                                type="button"
-                                onClick={() => onOpenCitation?.(experienceCitation)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-semibold transition-all cursor-pointer shadow-2xs group"
-                                title="Haz clic para auditar la página y el texto legal del pliego"
-                              >
-                                <FileText className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition-transform" />
-                                <span>Pág. {experienceCitation.page} · {experienceCitation.numeral}</span>
-                              </button>
-                            </td>
-                          </tr>
-
-                          {/* 4. CLASIFICACIÓN UNSPSC */}
-                          <tr className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors">
-                            <td className="py-4 px-4 font-semibold text-slate-800 dark:text-slate-200">
-                              Clasificación UNSPSC
-                            </td>
-                            <td className="py-4 px-4 text-slate-600 dark:text-slate-400 font-mono">
-                              {requiredUnspscList.join(', ')}
-                            </td>
-                            <td className="py-4 px-4 font-bold text-slate-900 dark:text-white font-mono">
-                              {unspscMatched.length > 0 ? unspscMatched.join(', ') : 'Sin coincidencia'}
-                            </td>
-                            <td className="py-4 px-4">
-                              {unspscPasses ? (
-                                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-600 dark:text-emerald-400">
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                  <span>Cumple</span>
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-400">
-                                  <X className="w-3.5 h-3.5 text-rose-500" />
-                                  <span>Código no acreditado</span>
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-4 px-4">
-                              <button
-                                type="button"
-                                onClick={() => onOpenCitation?.(unspscCitation)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-semibold transition-all cursor-pointer shadow-2xs group"
-                                title="Haz clic para auditar la página y el texto legal del pliego"
-                              >
-                                <FileText className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition-transform" />
-                                <span>Pág. {unspscCitation.page} · {unspscCitation.numeral}</span>
-                              </button>
-                            </td>
-                          </tr>
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>
-
-                {/* 3. ACCESO RÁPIDO AL SIMULADOR DE CONSORCIOS */}
-                <div className="p-4 rounded-xl bg-[#EDF4FF] dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 flex items-center justify-between flex-wrap gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-8 h-8 rounded-lg bg-[#0B5FFF] text-white flex items-center justify-center flex-shrink-0">
-                      <Users className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <p className="font-bold text-[#0B1739] dark:text-white">Simulador de Consorcios y Uniones Temporales</p>
-                        <span className="px-2 py-0.5 text-[10px] font-bold bg-purple-100 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300 rounded-full border border-purple-200 dark:border-purple-800 flex items-center gap-1">
-                          <Sparkles className="w-2.5 h-2.5" /> Enterprise
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">Combina la capacidad financiera y técnica de tu empresa con un socio para habilitar este proceso.</p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!planLimits.hasAdvancedConsortium) {
-                        onTriggerPlanGate('advanced_consortium');
-                      } else {
-                        onOpenConsortium();
-                      }
-                    }}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs flex items-center gap-1.5 ${
-                      planLimits.hasAdvancedConsortium
-                        ? 'bg-[#0B5FFF] hover:bg-[#084BD6] text-white'
-                        : 'bg-purple-600 hover:bg-purple-700 text-white'
-                    }`}
-                  >
-                    {!planLimits.hasAdvancedConsortium && <Lock className="w-3.5 h-3.5" />}
-                    <span>{planLimits.hasAdvancedConsortium ? 'Abrir Simulador' : 'Desbloquear con Enterprise'}</span>
-                  </button>
-                </div>
-
-              </div>
-            );
-          })()}
-
-          {/* PESTAÑA: DOCUMENTOS Y CHECKLIST */}
-          {activeTab === 'documentos' && (() => {
-            // Documentos exigidos (del pliego o lista estándar oficial)
-            const requiredDocs = ((tender.required_documents && tender.required_documents.length > 0)
-              ? tender.required_documents
-              : [
-                  'Carta de Presentación de la Oferta (Anexo N° 1)',
-                  'Certificación RUP Vigente con Estados Financieros',
-                  'Póliza de Seriedad de la Oferta expedida por Aseguradora',
-                  'Certificado de Pago de Aportes a Seguridad Social y Parafiscales',
-                  'Acreditación de Cumplimiento de Especificaciones Técnicas'
-                ]).filter((item: string) => !rupExempt || !isRupCertificate(item));
-
-            // Puntos fuertes acreditados (reasons)
-            let strengthsList: string[] = [];
-            if (tender.reasons && tender.reasons.length > 0) {
-              strengthsList = tender.reasons;
-            } else {
-              // Calcular puntos fuertes en base a compliance
-              const rawLiq = tender.financial_compliance?.liquidity;
-              const rawDbt = tender.financial_compliance?.debt;
-              const rawExp = tender.experience_compliance;
-
-              const compCurrentAssets = Number(company?.current_assets) || 0;
-              const compCurrentLiabilities = Number(company?.current_liabilities) || 1;
-              const liqVal = rawLiq?.value ?? (compCurrentLiabilities > 0 ? compCurrentAssets / compCurrentLiabilities : 1.86);
-              const liqReq = rawLiq?.required ?? 1.5;
-              if (rawLiq?.passes || liqVal >= liqReq) {
-                strengthsList.push(`Índice de Liquidez (${liqVal.toFixed(2)}) supera el mínimo exigido (${liqReq.toFixed(2)}).`);
-              }
-
-              const compTotalAssets = Number(company?.total_assets) || 0;
-              const compTotalLiabilities = Number(company?.total_liabilities) || 0;
-              const dbtVal = rawDbt?.value ?? (compTotalAssets > 0 ? compTotalLiabilities / compTotalAssets : 0.5);
-              const dbtMax = rawDbt?.max_allowed ?? 0.5;
-              if (rawDbt?.passes || dbtVal <= dbtMax) {
-                strengthsList.push(`Índice de Endeudamiento (${(dbtVal * 100).toFixed(1)}%) cumple el límite máximo (${(dbtMax * 100).toFixed(0)}%).`);
-              }
-
-              const expAccum = rawExp?.smmlv_accumulated ?? (Number(company?.smmlv_experience) || 0);
-              const expReq = rawExp?.smmlv_required ?? 100;
-              if (rawExp?.passes || expAccum >= expReq) {
-                strengthsList.push(`Experiencia RUP acreditada (${expAccum} SMMLV) cubre los ${expReq} SMMLV exigidos.`);
-              }
-
-              if (rawExp?.unspsc_matched && rawExp.unspsc_matched.length > 0) {
-                strengthsList.push(`Códigos UNSPSC coincidentes en el RUP: [${rawExp.unspsc_matched.join(', ')}].`);
-              }
-
-              if (strengthsList.length === 0) {
-                strengthsList.push(`Índice de Liquidez (${liqVal.toFixed(2)}) supera el mínimo exigido (${liqReq.toFixed(2)}).`);
-              }
-            }
-
-            return (
-              <div className="space-y-6 text-xs">
-                {/* GRID DE DOS COLUMNAS: PUNTOS FUERTES & CHECKLIST DE DOCUMENTOS */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
-                  
-                  {/* COLUMNA 1: PUNTOS FUERTES ACREDITADOS */}
-                  <div className="p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-[#F8FAFC]/50 dark:bg-slate-900/40 space-y-3.5">
-                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                      <span>PUNTOS FUERTES ACREDITADOS</span>
-                    </h4>
-
-                    <div className="space-y-2">
-                      {strengthsList.map((reason: string, idx: number) => (
-                        <div 
-                          key={idx}
-                          className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-800 text-slate-800 dark:text-slate-200 text-xs shadow-xs flex items-start gap-2.5"
-                        >
-                          <span className="text-emerald-500 font-bold text-base leading-none mt-0.5">•</span>
-                          <span className="leading-relaxed font-normal">{reason}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* COLUMNA 2: CHECKLIST DE DOCUMENTOS EXIGIDOS */}
-                  <div className="p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-[#F8FAFC]/50 dark:bg-slate-900/40 space-y-3.5">
-                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider flex items-center gap-2">
-                      <FileText className="w-4 h-4 text-blue-600" />
-                      <span>CHECKLIST DE DOCUMENTOS EXIGIDOS</span>
-                    </h4>
-
-                    <div className="space-y-2">
-                      {requiredDocs.map((doc: string, idx: number) => (
-                        <div 
-                          key={idx}
-                          className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-800 text-slate-800 dark:text-slate-200 text-xs shadow-xs flex items-center gap-2.5"
-                        >
-                          <CheckCircle2 className="w-4 h-4 text-blue-600 flex-shrink-0" />
-                          <span className="leading-relaxed font-normal">{doc}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                </div>
-
-                {/* BOTÓN GESTIÓN DE EXPEDIENTE / BÓVEDA */}
-                <div className="flex justify-end pt-2">
-                  <button
-                    type="button"
-                    onClick={onOpenDossier}
-                    className="px-4 py-2.5 bg-[#0B5FFF] hover:bg-[#084BD6] text-white rounded-xl font-bold text-xs shadow-xs flex items-center gap-2 transition-colors cursor-pointer"
-                  >
-                    <FileCheck className="w-4 h-4" />
-                    <span>Gestionar Bóveda de Documentos para este Proceso</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
 
           {/* PESTAÑA: ASISTENTE LEGAL IA */}
           {activeTab === 'asistente' && (
@@ -1292,7 +757,7 @@ export function TenderDetailDrawer({
                   <div className="flex justify-start">
                     <div className="p-3 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center gap-2 text-xs text-slate-500">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0B5FFF]" />
-                      <span>Analizando pliego con IA...</span>
+                      <span>Consultando al asistente…</span>
                     </div>
                   </div>
                 )}

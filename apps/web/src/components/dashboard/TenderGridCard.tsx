@@ -94,7 +94,7 @@ export function TenderGridCard({
           <div className="absolute top-2.5 right-2.5">
             <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold border shadow-xs backdrop-blur-xs flex items-center gap-1 ${matchBadgeClass}`}>
               <span className="w-1.5 h-1.5 rounded-full bg-current"></span>
-              <span>{score}% Match</span>
+              <span>{score}% afinidad</span>
             </span>
           </div>
 

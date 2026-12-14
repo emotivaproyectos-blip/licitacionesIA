@@ -107,7 +107,7 @@ export interface EvaluationResultDTO {
   missing_documents: string[];
   confidence_level: number;
 }
-const API_BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) || 'https://emotiva-licitia-api.onrender.com';
+export const API_BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) || 'https://emotiva-licitia-api.onrender.com';
 const SODA_SECOP2_URL = 'https://www.datos.gov.co/resource/p6dx-8zbt.json';
 const SODA_SECOP1_URL = 'https://www.datos.gov.co/resource/f789-7hwg.json';
 const SMMLV_2026 = 1400000.0;
