@@ -376,7 +376,9 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authInitialTab, setAuthInitialTab] = useState<'login' | 'signup' | 'magic'>('login');
   const [isOnboardingOpen, setIsOnboardingOpen] = useState(startOnboarding);
-  const [userSession, setUserSession] = useState<{ email: string; companyName?: string; organizationId?: string } | null>(account ? { email: account.email ?? '' } : null);
+  const [userSession, setUserSession] = useState<{
+    email: string; companyName?: string; organizationId?: string; department?: string; role?: string;
+  } | null>(account ? { email: account.email ?? '' } : null);
 
   // ESTADO MONETIZACIÓN SAAS Y PLANES CON RESTRICCIONES
   const [isSubModalOpen, setIsSubModalOpen] = useState(false);
@@ -467,7 +469,8 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
       const name = profile?.organization?.name || meta.company_name || meta.full_name || meta.name;
       const nit = profile?.organization?.nit || meta.nit;
       const organizationId = profile?.organization ? profile.organization_id : undefined;
-      setUserSession({ email: account.email ?? '', companyName: name, organizationId });
+      setUserSession({ email: account.email ?? '', companyName: name, organizationId,
+        department: profile?.organization?.department, role: profile?.role });
       const applyCompany = (previous: CompanyProfile) => ({
         ...previous, name: name || previous.name, nit: nit || previous.nit,
       });
@@ -1534,7 +1537,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
                 setFormCompany(company);
                 setShowCompanyModal(true);
               }}
-              alertsCount={evaluatedTenders.filter(t => t.compatibility_score >= 80).length}
               transparent={true}
             />
 
@@ -2206,26 +2208,16 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         citation={activeCitation}
       />
 
-      {/* MODAL CONFIGURACIÓN Y VISTA PREVIA DE ALERTAS 24/7 */}
-      <EmailAlertsModal
+      {account && <EmailAlertsModal
         isOpen={isEmailAlertsOpen}
         onClose={() => setIsEmailAlertsOpen(false)}
-        companyName={company.name}
-        defaultEmail={company.email || userSession?.email}
-        matchedTenders={evaluatedTenders.filter(t => t.compatibility_score >= 80).map(t => ({
-          secopId: t.secop_id,
-          processNumber: t.process_number,
-          title: t.title,
-          entityName: t.entity_name,
-          department: t.department,
-          budgetCop: t.budget_cop,
-          closingDate: t.closing_date,
-          compatibilityScore: t.compatibility_score,
-          verdict: t.verdict as any,
-          matchedUnspsc: t.experience_compliance.unspsc_matched,
-          processUrl: t.process_url || 'https://community.secop.gov.co'
-        }))}
-      />
+        organizationId={userSession?.organizationId}
+        canManage={userSession?.role === 'owner' || userSession?.role === 'admin'}
+        accountId={account.id}
+        accountEmail={account.email}
+        profileCodes={company.unspsc_codes}
+        profileDepartment={userSession?.department}
+      />}
 
       {/* MODAL CENTRO DE AYUDA & SOPORTE TÉCNICO OFICIAL (EMOTIVAPROYECTOS@GMAIL.COM) */}
       <SupportHelpModal

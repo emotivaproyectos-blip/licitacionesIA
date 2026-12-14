@@ -172,8 +172,28 @@ La documentación interactiva se expone automáticamente al iniciar el backend e
 | `GET` | `/api/v1/intelligence/competitors` | Consulta historial de un competidor. |
 | `GET` | `/api/v1/intelligence/entities` | Consulta actividad de una entidad pública. |
 | `GET` | `/api/v1/intelligence/paa` | Consulta registros del PAA. |
-| `POST` | `/api/v1/alerts/send-digest` | Envía un resumen de oportunidades. |
+| `POST` | `/api/v1/alerts/send-digest` | Ejecuta el resumen matutino. La llamada se autentica con el secreto del programador. |
 | `POST` | `/api/v1/support/send-ticket` | Registra una solicitud de soporte. |
+
+#### Activar las alertas de mínima cuantía
+
+1. Aplica `apps/api/app/db/email_alerts.sql` en el proyecto Supabase después de `supabase_users_sync.sql`.
+2. Configura un remitente en el backend. Para usar una cuenta de Gmail existente, sigue los pasos de **Envío con Gmail**. Para Resend, configura `ALERTS_EMAIL_PROVIDER=resend`, `RESEND_API_KEY` y `ALERTS_FROM_EMAIL` con una dirección de un dominio verificado en Resend. Genera un secreto aleatorio de al menos 32 caracteres para `LICITIA_ALERTS_TOKEN` y despliega la API y la web.
+3. En Supabase Vault, guarda el mismo secreto como `licitia_alerts_token` y la URL HTTPS base de la API como `licitia_alerts_api_url`. Aplica `apps/api/app/db/email_alerts_schedule.sql` para programar el inicio diario a las 6:30 a. m. de Colombia y los reintentos hasta las 7:30 a. m. Los horarios del script están en UTC.
+4. En el dashboard, abre **Alertas de mínima cuantía**, selecciona los departamentos y los códigos UNSPSC y activa el envío. La empresa recibe un correo en la dirección confirmada del propietario o administrador que guardó las preferencias, únicamente en los días con coincidencias.
+
+El resumen usa las invitaciones de SECOP II que siguen en fase de ofertas, con fecha de cierre futura y una categoría UNSPSC principal compatible con el rubro elegido. Bogotá D. C. se trata como una jurisdicción independiente de Cundinamarca. Se muestran hasta 25 invitaciones, ordenadas por cierre próximo.
+
+Cada empresa tiene como máximo un envío por fecha de Colombia. El historial registra cuando el proveedor acepta el mensaje. Los resultados de la llamada programada se pueden consultar en `net._http_response` en Supabase.
+
+#### Envío con Gmail
+
+La API de Gmail funciona por HTTPS en Render y permite usar la dirección existente de LicitIA. Solo el propietario del Gmail remitente autoriza a Google. Las empresas destinatarias reciben el resumen en el correo confirmado que ya tienen en LicitIA.
+
+1. Con el Gmail que enviará los resúmenes, crea un proyecto de Google Cloud dedicado en [modo personal](https://support.google.com/cloud/answer/15544987) y habilita [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) en ese proyecto.
+2. Crea un cliente OAuth de tipo **Aplicación web** con `https://developers.google.com/oauthplayground` como URI de redirección autorizada. En [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/), elige **Use your own OAuth credentials** y acceso **Offline**. Autoriza únicamente `https://www.googleapis.com/auth/gmail.send` desde el Gmail remitente e intercambia el código por el token de actualización.
+3. Guarda los valores en las variables del backend en Render. Configura `ALERTS_EMAIL_PROVIDER=gmail` y `ALERTS_FROM_EMAIL` con el Gmail autorizado. Guarda el ID de cliente, el secreto del cliente y el token de actualización en `GMAIL_OAUTH_CLIENT_ID`, `GMAIL_OAUTH_CLIENT_SECRET` y `GMAIL_OAUTH_REFRESH_TOKEN` respectivamente. Carga el secreto y el token directamente en Render. Retira la URI del Playground del cliente OAuth al terminar la autorización.
+4. Completa el despliegue y la programación de Supabase de la sección anterior. El historial registra la aceptación del mensaje por Gmail. Si se pierde la respuesta después de intentar el envío, el resumen queda pendiente de confirmación y no vuelve a enviarse ese día. Revisa **Enviados** en Gmail para comprobar el resultado.
 
 ### Pagos
 

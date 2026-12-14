@@ -10,7 +10,6 @@ export interface DashboardTopBarProps {
   companyName: string;
   onOpenNotifications: () => void;
   onOpenProfile: () => void;
-  alertsCount?: number;
   transparent?: boolean;
 }
 
@@ -23,7 +22,6 @@ export function DashboardTopBar({
   companyName,
   onOpenNotifications,
   onOpenProfile,
-  alertsCount = 0,
   transparent = false
 }: DashboardTopBarProps) {
 
@@ -97,12 +95,9 @@ export function DashboardTopBar({
           type="button"
           onClick={onOpenNotifications}
           className="relative p-2.5 text-slate-500 hover:text-[#0B1739] dark:text-slate-400 dark:hover:text-white rounded-xl bg-white dark:bg-slate-900 border border-[#E4EAF3] dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shadow-xs"
-          title="Ver alertas de contratación"
+          aria-label="Alertas de mínima cuantía"
         >
           <Bell className="w-4.5 h-4.5 text-[#64748B]" />
-          {alertsCount > 0 && (
-            <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#0B5FFF] ring-2 ring-white dark:ring-slate-900"></span>
-          )}
         </button>
 
         {/* AVATAR DE USUARIO */}

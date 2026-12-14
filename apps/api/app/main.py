@@ -34,6 +34,7 @@ from app.modules.documents.proponent_profile import (
     ConfirmProfileRequest
 )
 from app.modules.payments.router import router as payments_router
+from app.modules.secop.alert_router import router as alert_router
 
 app = FastAPI(
     title="Emotiva LicitIA - Public Procurement Intelligence API",
@@ -43,6 +44,7 @@ app = FastAPI(
 
 # 0. Incluir Rutas de Pagos y Suscripciones Wompi
 app.include_router(payments_router)
+app.include_router(alert_router)
 
 
 # 1. Compresión de red GZip (reduce entre 70% y 85% el payload JSON)
@@ -549,21 +551,6 @@ async def get_paa_radar(
 # -----------------------------------------------------------------------------
 # Endpoints de Alertas y Vigilancia 24/7 (SECOP II)
 # -----------------------------------------------------------------------------
-
-class SendAlertRequest(BaseModel):
-    company_name: str
-    recipient_email: str
-    tenders_count: Optional[int] = 2
-
-@app.post("/api/v1/alerts/send-digest", tags=["Alertas 24/7"])
-async def send_daily_digest_alert(payload: SendAlertRequest):
-    """Despacha el correo de alertas matutino con las licitaciones compatibles del día."""
-    from app.modules.secop.alert_worker import SECOPAlertWorker
-    return await SECOPAlertWorker.dispatch_daily_digest(
-        company_name=payload.company_name,
-        recipient_email=payload.recipient_email,
-        tenders_count=payload.tenders_count or 2
-    )
 
 # -----------------------------------------------------------------------------
 # Endpoints de Soporte y Mesa de Ayuda Oficial
