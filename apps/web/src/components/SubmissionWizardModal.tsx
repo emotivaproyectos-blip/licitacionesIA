@@ -42,7 +42,6 @@ import {
   generateLetterOfOffer,
   generateDossierZip, 
   getTenderRequiredDocuments,
-  dataUrlToBlob,
   findSignedOfferLetter,
   isCurrentOfferAttachment,
   isOfferLetter,
@@ -63,6 +62,7 @@ import { OfferPriceEditor, type OfferPriceProps } from './OfferPriceEditor';
 import { formatOfferPrice, isValidOfferPrice } from '../services/offerPricing';
 import { getVaultDocumentKind, isUsableVaultAttachment, loadCompanyVault, type VaultDocument } from '../services/companyVaultService';
 import { linkVaultRequirements } from '../services/dossierVaultAttachments';
+import { readAttachment } from '../services/vaultFiles';
 
 interface SubmissionWizardModalProps extends OfferPriceProps {
   isOpen: boolean;
@@ -235,7 +235,7 @@ export const SubmissionWizardModal: React.FC<SubmissionWizardModalProps> = ({
     if (!doc.mandatory || isOfferLetter(doc.id, doc)) return false;
     const previousPriceAttachment = userAttachments[doc.id]?.offerPrice !== undefined;
     return (doc.source === 'user_attached' || previousPriceAttachment)
-      && !(attachments[doc.id]?.file || attachments[doc.id]?.fileDataUrl);
+      && !(attachments[doc.id]?.file || attachments[doc.id]?.fileDataUrl || attachments[doc.id]?.vaultDocumentId);
   });
 
   // Manejar carga de archivo para un documento específico
@@ -332,7 +332,7 @@ export const SubmissionWizardModal: React.FC<SubmissionWizardModalProps> = ({
         if (!isUsableVaultAttachment(file, currentVault)) {
           throw new Error('Actualiza el soporte de bóveda ' + file.name + ' antes de preparar la oferta.');
         }
-        const blob = file.file || (file.fileDataUrl && dataUrlToBlob(file.fileDataUrl));
+        const blob = await readAttachment(file, currentVault, company.nit, accountId);
         if (!blob) throw new Error('Vuelve a adjuntar ' + file.name + ' para preparar la oferta.');
         const sourceDoc = currentVault.find(doc => doc.id === file.vaultDocumentId);
         let expiresOn = sourceDoc?.expiryDate?.slice(0, 10);

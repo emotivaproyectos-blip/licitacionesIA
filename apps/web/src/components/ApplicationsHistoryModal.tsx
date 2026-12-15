@@ -60,6 +60,8 @@ interface ApplicationsHistoryModalProps {
   accountId?: string;
   onClose: () => void;
   applications: ApplicationRecord[];
+  workspaceError: string;
+  onRetrySync: () => Promise<void>;
   onApplicationsChange: (updated: ApplicationRecord[]) => void;
   onOpenSubmissionReceipt?: (app: ApplicationRecord) => void;
   onOpenContract?: (app: ApplicationRecord) => void;
@@ -73,6 +75,8 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
   accountId,
   onClose,
   applications,
+  workspaceError,
+  onRetrySync,
   onApplicationsChange,
   onOpenSubmissionReceipt,
   onOpenContract,
@@ -87,6 +91,7 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
   const [expandedAppId, setExpandedAppId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState<boolean>(false);
+  const [isRemoving, setIsRemoving] = useState(false);
   const [portalScan, setPortalScan] = useState<{ id: string; busy: boolean; message: string; canOpen?: boolean } | null>(null);
   const mounted = useRef(false);
   const runningPortal = useRef(false);
@@ -103,7 +108,14 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
       if (!scope || runningPortal.current) return;
       const scan = await readApplicationUpdates('GET', scope).catch(() => null);
       if (!active || runningPortal.current || scope !== pendingPortal.current || !scan?.result) return;
-      onApplicationsChange(saveSecopPortalTracking(scope.applicationId, scan.result, companyNit, accountId));
+      try {
+        const records = await saveSecopPortalTracking(scope.applicationId, scan.result, companyNit, accountId);
+        if (active) onApplicationsChange(records);
+      } catch {
+        if (active) setSyncNotice('No se pudo guardar el seguimiento en Supabase. Intenta nuevamente.');
+        return;
+      }
+      if (!active) return;
       if (scan.status === 'done') setPortalScan({ id: scope.applicationId, busy: false, message: scannedMessage(scan) });
     };
     window.addEventListener('focus', completedInSecop);
@@ -156,7 +168,10 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
       pendingPortal.current = scope;
       const run = async (action: 'START' | 'OPEN' | 'GET') => {
         const scan = await readApplicationUpdates(action, scope);
-        if (scan?.result && mounted.current) onApplicationsChange(saveSecopPortalTracking(app.id, scan.result, companyNit, accountId));
+        if (scan?.result && mounted.current) {
+          const records = await saveSecopPortalTracking(app.id, scan.result, companyNit, accountId);
+          if (mounted.current) onApplicationsChange(records);
+        }
         return scan;
       };
       let scan: TrackingScan | null = await run(open ? 'OPEN' : 'START');
@@ -187,22 +202,29 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
     setConfirmDeleteId(id);
   };
 
-  const confirmDelete = () => {
-    if (confirmDeleteId) {
-      const updated = deleteApplicationRecord(confirmDeleteId, companyNit, accountId);
-      onApplicationsChange(updated);
+  const removeApplications = async (id?: string) => {
+    if (isRemoving) return;
+    setIsRemoving(true);
+    setSyncNotice(null);
+    try {
+      const records = id
+        ? await deleteApplicationRecord(id, companyNit, accountId)
+        : await clearApplicationsHistory(companyNit, accountId);
+      if (!mounted.current) return;
+      onApplicationsChange(records);
       setConfirmDeleteId(null);
+      setConfirmClearAll(false);
+    } catch (error) {
+      setSyncNotice(error instanceof Error ? error.message : 'No se pudo actualizar el historial.');
+      setConfirmDeleteId(null);
+      setConfirmClearAll(false);
+    } finally {
+      setIsRemoving(false);
     }
   };
 
   const handleClearAll = () => {
     setConfirmClearAll(true);
-  };
-
-  const confirmClear = () => {
-    const updated = clearApplicationsHistory(companyNit, accountId);
-    onApplicationsChange(updated);
-    setConfirmClearAll(false);
   };
 
   // Filtrado de postulaciones
@@ -289,10 +311,11 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
         </div>
 
         {/* NOTIFICACIÓN DE SINCRONIZACIÓN */}
-        {syncNotice && (
+        {(syncNotice || workspaceError) && (
           <div role="status" className="bg-blue-50 dark:bg-blue-950/40 border-b border-blue-200 dark:border-blue-800 px-6 py-2 text-xs font-semibold text-blue-800 dark:text-blue-300 flex items-center gap-2">
             <RefreshCw className="w-4 h-4 text-blue-600" />
-            <span>{syncNotice}</span>
+            <span>{syncNotice || workspaceError}</span>
+            {workspaceError && <button type="button" onClick={() => void onRetrySync()} className="font-semibold underline">Reintentar sincronización</button>}
           </div>
         )}
 
@@ -728,7 +751,8 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
               </button>
               <button
                 type="button"
-                onClick={confirmDelete}
+                onClick={() => { if (confirmDeleteId) void removeApplications(confirmDeleteId); }}
+                disabled={isRemoving}
                 className="px-4 py-2 rounded-xl text-sm font-bold text-white bg-rose-600 hover:bg-rose-700 transition-colors shadow-sm"
               >
                 Sí, eliminar
@@ -764,7 +788,8 @@ export const ApplicationsHistoryModal: React.FC<ApplicationsHistoryModalProps> =
               </button>
               <button
                 type="button"
-                onClick={confirmClear}
+                onClick={() => void removeApplications()}
+                disabled={isRemoving}
                 className="px-4 py-2 rounded-xl text-sm font-bold text-white bg-rose-600 hover:bg-rose-700 transition-colors shadow-sm"
               >
                 Sí, limpiar todo

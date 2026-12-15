@@ -10,6 +10,7 @@ import {
 import { formatOfferPrice } from '../services/offerPricing';
 import { downloadContractSupport } from '../services/contractWorkspace';
 import { triggerFileDownload } from '../services/dossierGenerator';
+import { readVaultFile } from '../services/vaultFiles';
 
 const inputClass = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950';
 const buttonClass = 'inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800';
@@ -99,10 +100,11 @@ export function ContractPaymentPanel({ payment, vaultDocs, companyNit, userId, b
     }, doc && isUsableVaultDocument(doc) ? doc : undefined);
   };
 
-  const downloadSupport = async (doc: Omit<VaultDocument, 'fileDataUrl'>) => {
+  const downloadSupport = async (doc: VaultDocument, fromVault = false) => {
     setDownloadError('');
     try {
-      triggerFileDownload(await downloadContractSupport(userId, doc.id), doc.filename);
+      const file = fromVault ? await readVaultFile(doc, companyNit, userId) : await downloadContractSupport(userId, doc.id);
+      triggerFileDownload(file, doc.filename);
     } catch {
       setDownloadError('No se pudo descargar el soporte. Inténtalo de nuevo.');
     }
@@ -184,9 +186,10 @@ export function ContractPaymentPanel({ payment, vaultDocs, companyNit, userId, b
                       <Download className="h-3.5 w-3.5 shrink-0" /> {savedDoc.filename}
                     </button>
                   ) : doc && (
-                    <a className={'mt-1 inline-flex items-start gap-1 break-all text-xs ' + linkClass} href={doc.fileDataUrl} download={doc.filename}>
+                    <button type="button" onClick={() => void downloadSupport(doc, true)}
+                      className={'mt-1 inline-flex items-start gap-1 break-all text-left text-xs ' + linkClass}>
                       <Download className="h-3.5 w-3.5 shrink-0" /> {doc.filename}
-                    </a>
+                    </button>
                   ))}
                 </div>
                 {editable && (

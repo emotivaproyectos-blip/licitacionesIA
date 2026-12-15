@@ -174,7 +174,7 @@ export function ContractsModal({ companyNit, initialApplication, vaultDocs, vaul
     setBusy(true);
     setError('');
     try {
-      if (supportFile) await syncContractSupport(workspace.userId, supportFile);
+      if (supportFile) await syncContractSupport(workspace.userId, supportFile, companyNit);
       const records = await updateContractWorkspace(workspace.userId, update);
       setWorkspace(current => current ? { ...current, records } : current);
       return true;

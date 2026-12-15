@@ -52,7 +52,6 @@ import {
   parseSecopDocumentTable,
   generateDossierZip, 
   triggerFileDownload,
-  dataUrlToBlob,
   findSignedOfferLetter,
   isCurrentOfferAttachment,
   isOfferLetter,
@@ -63,6 +62,7 @@ import { OfferPriceEditor, type OfferPriceProps } from './OfferPriceEditor';
 import { isValidOfferPrice } from '../services/offerPricing';
 import { auditTenderDocumentsApi } from '../services/api';
 import { isUsableVaultAttachment, isVaultAttachment, loadCompanyVault, type VaultDocument } from '../services/companyVaultService';
+import { readAttachment } from '../services/vaultFiles';
 import { linkVaultRequirements } from '../services/dossierVaultAttachments';
 
 interface DossierModalProps extends OfferPriceProps {
@@ -317,20 +317,19 @@ export const DossierModal: React.FC<DossierModalProps> = ({
   };
 
   // Descargar el documento actual
-  const handleDownloadCurrentDoc = () => {
+  const handleDownloadCurrentDoc = async () => {
     if (!documentActionsEnabled) return;
     const isAttached = currentAttachment;
     if (isAttached) {
-      if (isAttached.file) {
-        triggerFileDownload(isAttached.file as Blob, isAttached.name);
-        return;
-      }
-      if (isAttached.fileDataUrl) {
-        const blob = dataUrlToBlob(isAttached.fileDataUrl);
+      try {
+        const blob = await readAttachment(isAttached, loadCompanyVault(company.nit, accountId), company.nit, accountId);
         if (blob) {
           triggerFileDownload(blob, isAttached.name);
           return;
         }
+      } catch {
+        alert('No se pudo descargar el soporte de la bóveda. Intenta nuevamente.');
+        return;
       }
     }
 

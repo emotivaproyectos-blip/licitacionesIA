@@ -5,6 +5,7 @@ import {
   mergeLocalContracts, readLocalContractRecords, type ContractRecord,
 } from './contractPayments';
 import { supabase } from './supabase';
+import { readVaultFile } from './vaultFiles';
 
 const table = 'licitia_contract_workspaces';
 const bucket = 'licitia-contract-supports';
@@ -54,11 +55,11 @@ function supportPath(userId: string, documentId: string): string {
   return userId + '/' + documentId;
 }
 
-export async function syncContractSupport(userId: string, document: VaultDocument): Promise<Omit<VaultDocument, 'fileDataUrl'>> {
-  if (!hasVaultFile(document) || !document.fileDataUrl) throw new Error('El archivo de la bóveda ya no está disponible.');
+export async function syncContractSupport(userId: string, document: VaultDocument, companyNit: string): Promise<Omit<VaultDocument, 'fileDataUrl'>> {
+  if (!hasVaultFile(document)) throw new Error('El archivo de la bóveda ya no está disponible.');
   const { fileDataUrl, ...metadata } = document;
   const path = supportPath(userId, metadata.id);
-  const body = await (await fetch(fileDataUrl)).blob();
+  const body = await readVaultFile(document, companyNit, userId);
   const storage = supabase.storage.from(bucket);
   const { error } = await storage.upload(path, body, { contentType: 'application/octet-stream' });
   if (error && !(await storage.exists(path)).data) {
@@ -95,7 +96,7 @@ async function importLocalContracts(
       for (const support of payment.supports) {
         const doc = support.documentId && !support.notApplicable
           ? docs.find(candidate => candidate.id === support.documentId && hasVaultFile(candidate)) : undefined;
-        if (doc && !synced.has(doc.id)) synced.set(doc.id, await syncContractSupport(userId, doc));
+        if (doc && !synced.has(doc.id)) synced.set(doc.id, await syncContractSupport(userId, doc, nit));
         supports.push(doc ? { ...support, document: synced.get(doc.id) } : support);
       }
       payments.push({ ...payment, supports });

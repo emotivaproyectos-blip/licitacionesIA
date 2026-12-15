@@ -157,11 +157,3 @@ export function relatedVaultSupports(text: string, documents: VaultDocument[]): 
     }
   });
 }
-
-export function vaultFile(doc: VaultDocument): Blob {
-  const contents = doc.fileDataUrl?.split(',')[1];
-  if (!contents) throw new Error('El soporte no tiene un archivo disponible.');
-  const bytes = Uint8Array.from(atob(contents), char => char.charCodeAt(0));
-  const isPdf = new TextDecoder().decode(bytes.subarray(0, 1024)).includes('%PDF-');
-  return new Blob([bytes], { type: isPdf ? 'application/pdf' : 'application/octet-stream' });
-}

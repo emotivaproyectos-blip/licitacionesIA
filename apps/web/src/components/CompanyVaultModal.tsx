@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   Folder, 
@@ -35,11 +35,11 @@ import {
   VaultDocumentKind,
   VAULT_DOCUMENT_TYPES,
   VAULT_CATEGORIES, 
-  loadCompanyVault, 
-  addDocumentToVault, 
-  removeDocumentFromVault,
-  clearCompanyVault,
+  createVaultDocument,
+  hasVaultFile,
 } from '../services/companyVaultService';
+import { addCloudVaultDocument, removeCloudVaultDocuments } from '../services/companyWorkspace';
+import { readVaultFile } from '../services/vaultFiles';
 import { CompanyData, triggerFileDownload } from '../services/dossierGenerator';
 import { DocumentReadinessChecklist } from './DocumentReadinessChecklist';
 import type { TenderData } from '../services/dossierGenerator';
@@ -52,7 +52,9 @@ interface CompanyVaultModalProps {
   tender?: TenderData;
   initialView?: 'checklist' | 'documents';
   onSecopAccountChange: (hasAccount: boolean) => void;
-  onVaultUpdated?: (docs: VaultDocument[]) => void;
+  documents: VaultDocument[];
+  workspaceError: string;
+  onRetrySync: () => Promise<void>;
 }
 
 export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
@@ -63,9 +65,12 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
   tender,
   initialView = 'checklist',
   onSecopAccountChange,
-  onVaultUpdated
+  documents: docs,
+  workspaceError,
+  onRetrySync,
 }) => {
-  const [docs, setDocs] = useState<VaultDocument[]>([]);
+  const [vaultError, setVaultError] = useState('');
+  const [isSavingDocument, setIsSavingDocument] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<VaultCategory | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedDocId, setSelectedDocId] = useState<string>('');
@@ -82,18 +87,14 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
   const [uploadNotes, setUploadNotes] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [fileBase64, setFileBase64] = useState<string | undefined>(undefined);
+  const pendingUpload = useRef<Pick<VaultDocument, 'id' | 'fileDataUrl'> | null>(null);
 
   // Cargar documentos de la empresa al abrir
   useEffect(() => {
     if (isOpen) {
-      const loaded = loadCompanyVault(company.nit, accountId);
-      setDocs(loaded);
       setView(initialView);
-      if (loaded.length > 0) {
-        setSelectedDocId(loaded[0].id);
-      } else {
-        setSelectedDocId('');
-      }
+      setSelectedDocId('');
+      setVaultError('');
     }
   }, [isOpen, company.nit, accountId, initialView]);
 
@@ -139,17 +140,19 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
     }
   };
 
-  const handleSaveNewDocument = (e: React.FormEvent) => {
+  const handleSaveNewDocument = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!uploadName.trim()) return;
+    if (!uploadName.trim() || isSavingDocument) return;
     if (uploadKind && !fileBase64) {
       setUploadError('Selecciona el archivo del soporte para completar este punto.');
       return;
     }
     if (selectedFile && !fileBase64) return;
 
+    setIsSavingDocument(true);
+    setUploadError('');
     try {
-      const newDoc = addDocumentToVault(company.nit, {
+      const newDoc = createVaultDocument({
         category: uploadCategory,
         documentKind: uploadKind || undefined,
         name: uploadName.trim(),
@@ -162,18 +165,21 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
         description: uploadNotes || `Documento cargado en Bóveda Empresarial (${uploadCategory})`,
         legalBasis: 'Acreditación Documental Empresarial',
         fileDataUrl: fileBase64,
-      }, accountId);
-      const updated = [newDoc, ...docs];
-      setDocs(updated);
+      }, pendingUpload.current?.fileDataUrl === fileBase64 ? pendingUpload.current?.id : undefined);
+      pendingUpload.current = newDoc;
+      await addCloudVaultDocument(company.nit, accountId, newDoc);
+      pendingUpload.current = null;
       setSelectedDocId(newDoc.id);
       setIsUploading(false);
-      onVaultUpdated?.(updated);
-    } catch {
-      setUploadError('El navegador no pudo guardar el documento. Revisa el espacio disponible o intenta con un archivo más pequeño.');
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : 'No se pudo guardar el documento.');
+    } finally {
+      setIsSavingDocument(false);
     }
   };
 
   const openUpload = (kind?: VaultDocumentKind) => {
+    pendingUpload.current = null;
     setUploadKind(kind ?? '');
     setUploadName(kind ? VAULT_DOCUMENT_TYPES[kind].label : '');
     if (kind) setUploadCategory(VAULT_DOCUMENT_TYPES[kind].category);
@@ -186,43 +192,29 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
     setIsUploading(true);
   };
 
-  const handleDeleteDoc = (docId: string) => {
-    if (confirm('¿Deseas eliminar este documento de la Bóveda Empresarial?')) {
-      const updated = removeDocumentFromVault(company.nit, docId, accountId);
-      setDocs(updated);
-      if (selectedDocId === docId) {
-        setSelectedDocId(updated.length > 0 ? updated[0].id : '');
-      }
-      if (onVaultUpdated) {
-        onVaultUpdated(updated);
-      }
+  const handleDeleteDoc = async (docId?: string) => {
+    const prompt = docId ? '¿Deseas eliminar este documento de la Bóveda Empresarial?'
+      : '¿Deseas eliminar todos los documentos de la Bóveda Empresarial? Esta acción es irreversible.';
+    if (isSavingDocument || !confirm(prompt)) return;
+    setVaultError('');
+    setIsSavingDocument(true);
+    try {
+      await removeCloudVaultDocuments(company.nit, accountId, docId);
+      if (!docId || selectedDocId === docId) setSelectedDocId('');
+    } catch (error) {
+      setVaultError(error instanceof Error ? error.message : 'No se pudo eliminar el soporte.');
+    } finally {
+      setIsSavingDocument(false);
     }
   };
 
-  const handleClearVault = () => {
-    if (confirm('¿Estás seguro de que deseas eliminar TODOS los documentos de la Bóveda Empresarial? Esta acción es irreversible.')) {
-      clearCompanyVault(company.nit, accountId);
-      setDocs([]);
-      setSelectedDocId('');
-      if (onVaultUpdated) {
-        onVaultUpdated([]);
-      }
+  const handleDownloadDoc = async (doc: VaultDocument) => {
+    setVaultError('');
+    try {
+      triggerFileDownload(await readVaultFile(doc, company.nit, accountId), doc.filename);
+    } catch (error) {
+      setVaultError(error instanceof Error ? error.message : 'No se pudo abrir el soporte.');
     }
-  };
-
-  // Descargar documento fiel
-  const handleDownloadDoc = (doc: VaultDocument) => {
-    if (doc.fileDataUrl) {
-      const a = document.createElement('a');
-      a.href = doc.fileDataUrl;
-      a.download = doc.filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      return;
-    }
-    const blob = new Blob([`Documento oficial ${doc.name} para ${company.name} (NIT ${company.nit})`], { type: doc.fileType || 'application/pdf' });
-    triggerFileDownload(blob, doc.filename);
   };
 
   const activeDoc = docs.find(d => d.id === selectedDocId) || (docs.length > 0 ? docs[0] : null);
@@ -278,7 +270,8 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
           <div className="flex items-center gap-2">
             {totalDocs > 0 && (
               <button
-                onClick={handleClearVault}
+                onClick={() => void handleDeleteDoc()}
+                disabled={isSavingDocument}
                 className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-xs font-semibold transition-colors"
                 title="Eliminar todos los documentos de la bóveda"
               >
@@ -315,6 +308,12 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
             Archivos de la bóveda
           </button>
         </nav>
+        {(workspaceError || vaultError) && (
+          <p role="status" className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-100">
+            {vaultError || workspaceError}
+            {workspaceError && <button type="button" className="ml-2 font-semibold underline" onClick={() => void onRetrySync()}>Reintentar sincronización</button>}
+          </p>
+        )}
         {view === 'checklist' ? (
           <div className="min-h-0 flex-1 overflow-y-auto">
             <DocumentReadinessChecklist documents={docs} tender={tender} naturalPerson={company.proponent_type === 'natural' || company.proponent_type === 'persona_natural'}
@@ -512,7 +511,8 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
 
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => handleDownloadDoc(activeDoc)}
+                      onClick={() => void handleDownloadDoc(activeDoc)}
+                      disabled={!hasVaultFile(activeDoc)}
                       className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B5FFF] hover:bg-[#084BD6] text-white font-bold text-xs shadow-xs transition-colors"
                     >
                       <Download className="w-3.5 h-3.5" />
@@ -520,7 +520,8 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                     </button>
 
                     <button
-                      onClick={() => handleDeleteDoc(activeDoc.id)}
+                      onClick={() => void handleDeleteDoc(activeDoc.id)}
+                      disabled={isSavingDocument}
                       className="p-2 rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
                       title="Eliminar de la bóveda"
                     >
@@ -773,10 +774,10 @@ export const CompanyVaultModal: React.FC<CompanyVaultModalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={!uploadName.trim() || (Boolean(uploadKind || selectedFile) && !fileBase64)}
+                  disabled={isSavingDocument || !uploadName.trim() || (Boolean(uploadKind || selectedFile) && !fileBase64)}
                   className="px-5 py-2 bg-[#0B5FFF] hover:bg-[#084BD6] text-white font-bold text-xs rounded-xl shadow-xs transition-colors"
                 >
-                  Guardar en Bóveda
+                  {isSavingDocument ? 'Guardando…' : 'Guardar en Bóveda'}
                 </button>
               </div>
             </form>

@@ -46,6 +46,7 @@ export interface VaultDocument {
   legalBasis: string;
   legal_basis?: string;
   fileDataUrl?: string; // Para previsualización o descarga
+  cloudFile?: boolean;
 }
 
 export interface VaultCategoryMeta {
@@ -154,6 +155,10 @@ export function getVaultDocumentStatus(doc: VaultDocument): VaultDocument['statu
 }
 
 export function hasVaultFile(doc: VaultDocument): boolean {
+  return doc.cloudFile === true || hasLocalVaultFile(doc);
+}
+
+export function hasLocalVaultFile(doc: VaultDocument): boolean {
   return typeof doc.fileDataUrl === 'string' && /^data:[^,]*;base64,[a-z0-9+/]/i.test(doc.fileDataUrl);
 }
 
@@ -187,54 +192,27 @@ export function getDefaultCompanyVault(_companyNit?: string, _companyName?: stri
   return [];
 }
 
-// Vaciar completamente la Bóveda Documental
-export function clearCompanyVault(companyNit: string, accountId: string | undefined): void {
-  if (!accountId || typeof window === 'undefined') return;
-  const storageKey = `licitia_vault_v2:${accountId}:${companyNit.replace(/[^a-z0-9]/gi, '').toUpperCase()}`;
-  try {
-    localStorage.removeItem(storageKey);
-  } catch (err) {
-    console.error('[Company Vault] Error clearing vault:', err);
-  }
+function vaultStorageKey(companyNit: string, accountId: string): string {
+  return `licitia_vault_v2:${accountId}:${companyNit.replace(/[^a-z0-9]/gi, '').toUpperCase()}`;
 }
 
-// Cargar Bóveda Documental de LocalStorage (Purga automáticamente cualquier dato demo y conserva solo archivos reales)
+const syncedVaults = new Map<string, VaultDocument[]>();
+
+export function setSyncedVault(companyNit: string, accountId: string, docs: VaultDocument[]): void {
+  syncedVaults.set(vaultStorageKey(companyNit, accountId), docs);
+}
+
 export function loadCompanyVault(companyNit: string, accountId: string | undefined): VaultDocument[] {
-  if (!accountId || typeof window === 'undefined') return [];
+  if (!accountId) return [];
+  const docs = syncedVaults.get(vaultStorageKey(companyNit, accountId)) ?? readLocalVault(companyNit, accountId);
+  return docs.map(doc => ({ ...doc, status: getVaultDocumentStatus(doc) }));
+}
 
-  const storageKey = `licitia_vault_v2:${accountId}:${companyNit.replace(/[^a-z0-9]/gi, '').toUpperCase()}`;
-  const stored = localStorage.getItem(storageKey);
-  if (!stored) {
-    saveCompanyVault(companyNit, [], accountId);
-    return [];
-  }
-
+export function readLocalVault(companyNit: string, accountId: string): VaultDocument[] {
   try {
-    const parsed: VaultDocument[] = JSON.parse(stored);
-    if (!Array.isArray(parsed)) {
-      saveCompanyVault(companyNit, [], accountId);
-      return [];
-    }
-
-    // Filtrar documentos de prueba heredados (IDs como 'doc_rut_oficial', 'doc_camara_comercio', etc.)
-    // Los documentos reales subidos por el usuario inician con 'vault_doc_'
-    const realDocs = parsed.filter(doc => 
-      Boolean(doc && doc.id && !doc.id.startsWith('doc_') && doc.id.startsWith('vault_doc_'))
-    );
-
-    // Si existían documentos demo de prueba en el navegador, depurarlos de inmediato
-    if (realDocs.length !== parsed.length) {
-      saveCompanyVault(companyNit, realDocs, accountId);
-    }
-
-    // Recalcular estados de vigencia únicamente para los documentos reales
-    return realDocs.map(doc => ({
-      ...doc,
-      status: getVaultDocumentStatus(doc)
-    }));
-  } catch (err) {
-    console.warn('[Company Vault] Error parsing stored vault, resetting to empty:', err);
-    saveCompanyVault(companyNit, [], accountId);
+    const parsed: VaultDocument[] = JSON.parse(localStorage.getItem(vaultStorageKey(companyNit, accountId)) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter(doc => /^vault_doc_[a-z0-9_]+$/i.test(doc?.id ?? '')) : [];
+  } catch {
     return [];
   }
 }
@@ -242,7 +220,7 @@ export function loadCompanyVault(companyNit: string, accountId: string | undefin
 // Guardar Bóveda Documental en LocalStorage
 export function saveCompanyVault(companyNit: string, docs: VaultDocument[], accountId: string | undefined): boolean {
   if (!accountId || typeof window === 'undefined') return false;
-  const storageKey = `licitia_vault_v2:${accountId}:${companyNit.replace(/[^a-z0-9]/gi, '').toUpperCase()}`;
+  const storageKey = vaultStorageKey(companyNit, accountId);
   try {
     localStorage.setItem(storageKey, JSON.stringify(docs));
     return true;
@@ -252,10 +230,8 @@ export function saveCompanyVault(companyNit: string, docs: VaultDocument[], acco
   }
 }
 
-// Agregar nuevo documento a la Bóveda
-export function addDocumentToVault(companyNit: string, newDoc: Omit<VaultDocument, 'id' | 'uploadedAt' | 'status'>, accountId: string | undefined): VaultDocument {
-  const currentDocs = loadCompanyVault(companyNit, accountId);
-  const id = `vault_doc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+export function createVaultDocument(newDoc: Omit<VaultDocument, 'id' | 'uploadedAt' | 'status'>, previousId?: string): VaultDocument {
+  const id = previousId ?? `vault_doc_${crypto.randomUUID().replace(/-/g, '')}`;
   const uploadedAt = new Date().toISOString().split('T')[0];
   const fullDoc: VaultDocument = {
     ...newDoc,
@@ -265,17 +241,7 @@ export function addDocumentToVault(companyNit: string, newDoc: Omit<VaultDocumen
   };
   fullDoc.status = getVaultDocumentStatus(fullDoc);
 
-  const updatedDocs = [fullDoc, ...currentDocs];
-  if (!saveCompanyVault(companyNit, updatedDocs, accountId)) throw new Error('No se pudo guardar el documento.');
   return fullDoc;
-}
-
-// Eliminar documento de la Bóveda
-export function removeDocumentFromVault(companyNit: string, docId: string, accountId: string | undefined): VaultDocument[] {
-  const currentDocs = loadCompanyVault(companyNit, accountId);
-  const updated = currentDocs.filter(d => d.id !== docId);
-  saveCompanyVault(companyNit, updated, accountId);
-  return updated;
 }
 
 /**

@@ -101,6 +101,7 @@ import {
   RecommendedTender 
 } from './services/recommendationService';
 import { loadCompanyVault, VaultDocument } from './services/companyVaultService';
+import { localWorkspaceCompanies, normalizeCompanyKey, refreshCompanyWorkspace, workspaceChanged } from './services/companyWorkspace';
 import { 
   PlanId, 
   PLAN_LIMITS_MAP, 
@@ -409,18 +410,59 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
   const [vaultDocs, setVaultDocs] = useState<VaultDocument[]>(() => loadCompanyVault(company.nit, accountId));
   const [applicationsHistory, setApplicationsHistory] = useState<ApplicationRecord[]>(() => getApplicationsHistory(company.nit, accountId));
+  const [workspaceError, setWorkspaceError] = useState('');
   const [submittedTenders, setSubmittedTenders] = useState<Record<string, { radicadoCode: string; submittedAt: string }>>({});
   const [confirmedOfferPrices, setConfirmedOfferPrices] = useState<Record<string, number>>({});
   const [dossierDocsMap, setDossierDocsMap] = useState<Record<string, RequiredDossierDoc[]>>({});
   const [dossierAttachmentsMap, setDossierAttachmentsMap] = useState<Record<string, Record<string, AttachedFileInfo>>>({});
 
-  // Sincronizar historial de postulaciones y bóveda cuando cambia la empresa / cuenta activa
+  const workspaceScope = JSON.stringify([accountId, normalizeCompanyKey(company.nit)]);
+  const activeWorkspace = useRef(workspaceScope);
+  activeWorkspace.current = workspaceScope;
+  const refreshWorkspace = useCallback(async () => {
+    if (!accountId) return;
+    try {
+      await refreshCompanyWorkspace(company.nit, accountId);
+      if (activeWorkspace.current === workspaceScope) setWorkspaceError('');
+    } catch (error) {
+      if (activeWorkspace.current === workspaceScope) {
+        setWorkspaceError(error instanceof Error ? error.message : 'No se pudo sincronizar el espacio de la empresa.');
+      }
+    }
+  }, [company.nit, accountId, workspaceScope]);
+
   useEffect(() => {
-    const history = getApplicationsHistory(company.nit, accountId);
-    setApplicationsHistory(history);
-    const loadedVault = loadCompanyVault(company.nit, accountId);
-    setVaultDocs(loadedVault);
-  }, [company.nit, accountId]);
+    const showWorkspace = () => {
+      setApplicationsHistory(getApplicationsHistory(company.nit, accountId));
+      setVaultDocs(loadCompanyVault(company.nit, accountId));
+    };
+    const onWorkspaceChanged = (event: Event) => {
+      const scope = (event as CustomEvent<{ accountId: string; companyKey: string }>).detail;
+      if (scope?.accountId === accountId && scope?.companyKey === normalizeCompanyKey(company.nit)) showWorkspace();
+    };
+    setWorkspaceError('');
+    showWorkspace();
+    if (!accountId) return;
+    window.addEventListener(workspaceChanged, onWorkspaceChanged);
+    window.addEventListener('focus', refreshWorkspace);
+    window.addEventListener('online', refreshWorkspace);
+    void refreshWorkspace();
+    return () => {
+      window.removeEventListener(workspaceChanged, onWorkspaceChanged);
+      window.removeEventListener('focus', refreshWorkspace);
+      window.removeEventListener('online', refreshWorkspace);
+    };
+  }, [company.nit, accountId, refreshWorkspace]);
+
+  useEffect(() => {
+    if (!accountId) return;
+    const companies = localWorkspaceCompanies(accountId).filter(nit => nit !== normalizeCompanyKey(company.nit));
+    for (const nit of companies) {
+      void refreshCompanyWorkspace(nit, accountId).catch(() => {
+        // Los datos guardados con otro NIT siguen disponibles localmente para reintentar con ese perfil.
+      });
+    }
+  }, [accountId, company.nit]);
 
   // Salvaguarda: Asegurar que el simulador de consorcios nunca se abra si el usuario no tiene plan Enterprise
   useEffect(() => {
@@ -1244,7 +1286,8 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     : '0.0';
 
   const draftKey = selectedTender ? JSON.stringify([userSession?.email, company.nit || company.name, selectedTender.source_platform, selectedTender.id]) : '';
-  const selectedSubmission = draftKey ? submittedTenders[draftKey] : null;
+  const selectedSubmission = draftKey ? submittedTenders[draftKey]
+    ?? applicationsHistory.find(item => item.tenderId === selectedTender?.id) : null;
   const confirmOfferPrice = (price: number) => {
     if (!selectedTender || selectedSubmission || !isValidOfferPrice(price, selectedTender.budget_cop)) return;
     setConfirmedOfferPrices(previous => ({ ...previous, [draftKey]: price }));
@@ -1734,6 +1777,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
 
       {/* MODAL BÓVEDA DOCUMENTAL EMPRESARIAL */}
       <CompanyVaultModal
+        key={workspaceScope}
         accountId={accountId}
         isOpen={isCompanyVaultOpen}
         onClose={() => setIsCompanyVaultOpen(false)}
@@ -1746,7 +1790,9 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           setFormCompany(previous => ({ ...previous, has_secop_account }));
           storeCompanyProfile(updated);
         }}
-        onVaultUpdated={(updated) => setVaultDocs(updated)}
+        documents={vaultDocs}
+        workspaceError={workspaceError}
+        onRetrySync={refreshWorkspace}
       />
 
       {/* MODAL ASISTENTE INTERACTIVO DE RADICACIÓN SECOP */}
@@ -1765,7 +1811,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           userAttachments={dossierAttachmentsMap[draftKey] || {}}
           vaultDocs={vaultDocs}
           onAttachmentsChange={updateDossierAttachments}
-          onSubmissionComplete={(info) => {
+          onSubmissionComplete={async (info) => {
             setSubmittedTenders(prev => ({
               ...prev,
               [draftKey]: {
@@ -1777,25 +1823,32 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
             // Registrar automáticamente en el historial de postulaciones
             if (selectedTender && !getApplicationsHistory(company.nit, accountId).some(record =>
               record.tenderId === info.tenderId && record.radicadoCode === info.radicadoCode)) {
-              addApplicationRecord({
-                tenderId: selectedTender.id,
-                secopId: selectedTender.secop_id,
-                processNumber: selectedTender.process_number,
-                entityName: selectedTender.entity_name,
-                entityNit: selectedTender.entity_nit,
-                title: selectedTender.title,
-                sourcePlatform: selectedTender.source_platform,
-                budgetCop: selectedTender.budget_cop,
-                proposedValue: info.proposedValue,
-                radicadoCode: info.radicadoCode,
-                submittedAt: info.submittedAt,
-                receiptUrl: info.receiptUrl || undefined,
-                closingDate: selectedTender.closing_date,
-                department: selectedTender.department,
-                processUrl: selectedTender.process_url,
-                contractType: selectedTender.contract_type
-              }, company.nit, accountId);
-              setApplicationsHistory(getApplicationsHistory(company.nit, accountId));
+              try {
+                await addApplicationRecord({
+                  tenderId: selectedTender.id,
+                  secopId: selectedTender.secop_id,
+                  processNumber: selectedTender.process_number,
+                  entityName: selectedTender.entity_name,
+                  entityNit: selectedTender.entity_nit,
+                  title: selectedTender.title,
+                  sourcePlatform: selectedTender.source_platform,
+                  budgetCop: selectedTender.budget_cop,
+                  proposedValue: info.proposedValue,
+                  radicadoCode: info.radicadoCode,
+                  submittedAt: info.submittedAt,
+                  receiptUrl: info.receiptUrl || undefined,
+                  closingDate: selectedTender.closing_date,
+                  department: selectedTender.department,
+                  processUrl: selectedTender.process_url,
+                  contractType: selectedTender.contract_type
+                }, company.nit, accountId);
+                if (activeWorkspace.current === workspaceScope) setApplicationsHistory(getApplicationsHistory(company.nit, accountId));
+                void refreshWorkspace();
+              } catch (error) {
+                if (activeWorkspace.current === workspaceScope) {
+                  setWorkspaceError(error instanceof Error ? error.message : 'No se pudo guardar el radicado.');
+                }
+              }
             }
           }}
         />
@@ -2102,6 +2155,8 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         isOpen={isHistoryModalOpen}
         onClose={() => setIsHistoryModalOpen(false)}
         applications={applicationsHistory}
+        workspaceError={workspaceError}
+        onRetrySync={refreshWorkspace}
         onApplicationsChange={setApplicationsHistory}
         onOpenContract={application => {
           setIsHistoryModalOpen(false);

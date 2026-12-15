@@ -8,6 +8,7 @@ import JSZip from 'jszip';
 import { formatOfferPrice, isValidOfferPrice } from './offerPricing.ts';
 import { getRupExemptModality, isRupCertificate } from './procurementModalities.ts';
 import { isUsableVaultAttachment, loadCompanyVault } from './companyVaultService.ts';
+import { readAttachment } from './vaultFiles.ts';
 
 export interface CompanyData {
   name: string;
@@ -1538,7 +1539,7 @@ export async function generateDossierZip(
       || !isUsableVaultAttachment(attachInfo, vault)
       || (getRupExemptModality(tender) && isRupCertificate(docId))) continue;
     if (isOfferLetter(docId, docsList.find(doc => doc.id === docId)) && signedLetterInfo?.file === attachInfo.file && attachInfo.file) continue;
-    const payload = attachInfo.file || (attachInfo.fileDataUrl ? dataUrlToBlob(attachInfo.fileDataUrl) : null);
+    const payload = await readAttachment(attachInfo, vault, company.nit, options.accountId);
     if (!payload) continue;
     
     const targetDoc = docsList.find(d => d.id === docId);

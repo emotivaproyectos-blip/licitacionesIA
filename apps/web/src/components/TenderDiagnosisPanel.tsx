@@ -3,9 +3,10 @@ import { FileSearch, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
 import { getVaultDocumentKind, isUsableVaultDocument, loadCompanyVault, type VaultDocument } from '../services/companyVaultService';
 import { normalizeProcurementText } from '../services/procurementModalities';
 import {
-  analyzeDiagnosisPages, groupDiagnosisPages, mentionsProcessReference, relatedVaultSupports, vaultFile, verifyCompanySupport,
+  analyzeDiagnosisPages, groupDiagnosisPages, mentionsProcessReference, relatedVaultSupports, verifyCompanySupport,
   type CitedRequirement, type CompanyEvidence,
 } from '../services/tenderDiagnosis';
+import { readVaultFile } from '../services/vaultFiles';
 
 interface Props {
   companyNit: string;
@@ -30,8 +31,13 @@ const pendingStyle = 'rounded-full bg-amber-50 px-2 py-1 text-xs font-semibold t
 const verifiedStyle = 'rounded-full bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300';
 const linkStyle = 'inline-flex items-center gap-1 text-sm font-semibold text-blue-700 underline underline-offset-2 dark:text-blue-300';
 
-function openSupport(document: VaultDocument, page?: number) {
-  const file = vaultFile(document);
+async function readSupport(document: VaultDocument, companyNit: string, accountId?: string) {
+  const file = await readVaultFile(document, companyNit, accountId);
+  const header = new TextDecoder().decode(await file.slice(0, 1024).arrayBuffer());
+  return file.slice(0, file.size, header.includes('%PDF-') ? 'application/pdf' : 'application/octet-stream');
+}
+
+function openSupport(document: VaultDocument, file: Blob, page?: number) {
   const url = URL.createObjectURL(file);
   const link = window.document.createElement('a');
   link.href = page && file.type === 'application/pdf' ? `${url}#page=${page}` : url;
@@ -74,7 +80,8 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
         if (controller.signal.aborted) return;
         if (kind !== 'rup' && kind !== 'financieros' && kind !== 'rut') continue;
         try {
-          const file = vaultFile(doc);
+          const file = await readSupport(doc, companyNit, accountId);
+          if (controller.signal.aborted) return;
           if (file.type === 'application/pdf') results.push({ document: doc, pages: await readPdfPages(file, controller.signal) });
         } catch {
           // Los soportes ilegibles quedan disponibles para revisión manual.
@@ -161,9 +168,9 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
     }
   }
 
-  function showSupport(document: VaultDocument, page?: number) {
+  async function showSupport(document: VaultDocument, page?: number) {
     try {
-      openSupport(document, page);
+      openSupport(document, await readSupport(document, companyNit, accountId), page);
     } catch {
       setError('No pudimos abrir el soporte de la bóveda. Comprueba el archivo y vuelve a subirlo si hace falta.');
     }
