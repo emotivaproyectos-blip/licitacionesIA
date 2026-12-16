@@ -2,7 +2,6 @@
 FROM rust:1.100.1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-RUN cargo fetch --locked
 COPY src ./src
 RUN cargo build --locked --release --bin licitia-api
 
