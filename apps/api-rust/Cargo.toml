@@ -1,0 +1,31 @@
+[package]
+name = "licitia-api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[dependencies]
+base64 = "0.22"
+futures-util = "0.3"
+hex = "0.4"
+http-body-util = "0.1"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+indexmap = "2"
+jiff = "1"
+laravel-rust = { version = "=0.3.0", default-features = false, features = ["redis"] }
+multer = "=4.0.0-rc.1"
+pdf-extract = "0.12.1"
+regex = "1"
+roxmltree = "0.21.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
+subtle = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "sync", "time"] }
+tower-http = { version = "0.7", features = ["compression-gzip"] }
+url = "2"
+uuid = "1"
+zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

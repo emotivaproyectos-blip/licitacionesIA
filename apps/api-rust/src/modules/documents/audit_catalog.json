@@ -1,0 +1,247 @@
+{
+  "known_process": [
+    {
+      "id": "formatos_docx",
+      "title": "FORMATOS.docx (Formatos Oficiales de la Entidad)",
+      "category": "juridico",
+      "mandatory": true,
+      "source": "agent_generated",
+      "template_type": "letter",
+      "filename": "FORMATOS.docx",
+      "legal_basis": "Invitación Pública / Numeral de Requisitos de la Oferta",
+      "description": "Formularios oficiales de postulación suministrados por la entidad: Carta de Presentación, Propuesta Económica y Declaración de Inhabilidades."
+    },
+    {
+      "id": "matriz_riesgos",
+      "title": "MATRIZ DE RIESGOS.pdf",
+      "category": "tecnico",
+      "mandatory": true,
+      "source": "agent_generated",
+      "template_type": "risk_matrix",
+      "filename": "MATRIZ DE RIESGOS.pdf",
+      "legal_basis": "Ley 1150 de 2007 (Art. 4) / Manual de Riesgos CCE",
+      "description": "Matriz oficial de tipificación, estimación y asignación de riesgos previsibles del proceso."
+    },
+    {
+      "id": "oficio_decreto_287",
+      "title": "OFICIO SOLICITUD DE INFORMACION CARACTERIZACION DE EMPRENDIMIENTO DECRETO 287 DE 2026.pdf",
+      "category": "juridico",
+      "mandatory": true,
+      "source": "agent_generated",
+      "template_type": "mipyme",
+      "filename": "OFICIO SOLICITUD DE INFORMACION CARACTERIZACION DE EMPRENDIMIENTO DECRETO 287 DE 2026.pdf",
+      "legal_basis": "Decreto 287 de 2026 / Criterios de Caracterización de Emprendimiento e Inclusión",
+      "description": "Formulario oficial de caracterización de emprendimiento y personería jurídica para el proceso contractual."
+    },
+    {
+      "id": "invitacion_publica",
+      "title": "INVITACION PUBLICA_compressed.pdf (Pliego de Condiciones)",
+      "category": "juridico",
+      "mandatory": false,
+      "source": "pliego_reference",
+      "filename": "INVITACION PUBLICA_compressed.pdf",
+      "legal_basis": "Documento Maestro de la Convocatoria Pública SECOP II",
+      "description": "Pliego oficial definitivo expedido por la entidad con el cronograma, especificaciones y criterios de evaluación."
+    },
+    {
+      "id": "estudios_previos",
+      "title": "ESTUDIOS PREVIOS_compressed-1.pdf",
+      "category": "tecnico",
+      "mandatory": false,
+      "source": "pliego_reference",
+      "filename": "ESTUDIOS PREVIOS_compressed-1.pdf",
+      "legal_basis": "Artículo 2.2.1.1.2.1.1 del Decreto 1082 de 2015",
+      "description": "Estudios previos técnicos y jurídicos que fundamentan la necesidad del contrato."
+    },
+    {
+      "id": "justificacion_necesidad",
+      "title": "JUSTIFICACION DE LA NECESIDAD Y ANEXO GRAFICO_compressed.pdf",
+      "category": "tecnico",
+      "mandatory": false,
+      "source": "pliego_reference",
+      "filename": "JUSTIFICACION DE LA NECESIDAD Y ANEXO GRAFICO_compressed.pdf",
+      "legal_basis": "Anexo Técnico del Pliego",
+      "description": "Memoria justificativa del objeto contractual con especificaciones gráficas y alcance de los entregables."
+    },
+    {
+      "id": "estudio_mercado",
+      "title": "ESTUDIO DE MERCADO.pdf",
+      "category": "economico",
+      "mandatory": false,
+      "source": "pliego_reference",
+      "filename": "ESTUDIO DE MERCADO.pdf",
+      "legal_basis": "Análisis de Precios de Mercado Colombia Compra Eficiente",
+      "description": "Cotizaciones y análisis histórico de precios para la determinación del presupuesto oficial."
+    },
+    {
+      "id": "analisis_sector",
+      "title": "ANALISIS DEL SECTOR.pdf",
+      "category": "economico",
+      "mandatory": false,
+      "source": "pliego_reference",
+      "filename": "ANALISIS DEL SECTOR.pdf",
+      "legal_basis": "Guía para la Elaboración del Análisis del Sector Económico CCE",
+      "description": "Estudio de oferta, demanda y proveedores del sector en Colombia."
+    },
+    {
+      "id": "cdp_pdf",
+      "title": "CDP.pdf (Certificado de Disponibilidad Presupuestal)",
+      "category": "financiero",
+      "mandatory": false,
+      "source": "pliego_reference",
+      "filename": "CDP.pdf",
+      "legal_basis": "Estatuto Orgánico del Presupuesto",
+      "description": "Certificado de disponibilidad presupuestal que ampara el valor del proceso contractual."
+    },
+    {
+      "id": "paa_pdf",
+      "title": "PAA.pdf (Plan Anual de Adquisiciones)",
+      "category": "financiero",
+      "mandatory": false,
+      "source": "pliego_reference",
+      "filename": "PAA.pdf",
+      "legal_basis": "Plan Anual de Adquisiciones de la Entidad",
+      "description": "Línea del Plan Anual de Adquisiciones donde se encuentra registrada la compra."
+    }
+  ],
+  "minimum": [
+    {
+      "id": "carta_oferta",
+      "title": "Carta de Presentación de la Oferta (Formato Oficial)",
+      "category": "juridico",
+      "mandatory": true,
+      "source": "agent_generated",
+      "template_type": "letter",
+      "filename": "01_Carta_Presentacion_{process_number}.doc",
+      "legal_basis": "Invitación Pública de Mínima Cuantía",
+      "description": "Carta formal de postulación y manifestación de aceptación de la invitación pública."
+    },
+    {
+      "id": "propuesta_economica",
+      "title": "Formulario de Oferta Económica (IVA Discriminado)",
+      "category": "economico",
+      "mandatory": true,
+      "source": "agent_generated",
+      "template_type": "economy",
+      "filename": "02_Oferta_Economica_{process_number}.doc",
+      "legal_basis": "Criterio de Menor Precio Ofrecido",
+      "description": "Valor confirmado por el proponente. Diligencia los ítems, valores unitarios e impuestos según la invitación."
+    },
+    {
+      "id": "rut_cert",
+      "title": "Registro Único Tributario (RUT) Actualizado",
+      "category": "financiero",
+      "mandatory": true,
+      "source": "user_attached",
+      "filename": "RUT_Actualizado.pdf",
+      "legal_basis": "Capacidad Jurídica y Tributaria DIAN",
+      "description": "Copia del RUT con fecha de generación reciente y actividad económica acorde."
+    },
+    {
+      "id": "parafiscales",
+      "title": "Certificado de Pago de Seguridad Social y Parafiscales",
+      "category": "juridico",
+      "mandatory": true,
+      "source": "user_attached",
+      "filename": "Certificado_Parafiscales_Ley789.pdf",
+      "legal_basis": "Ley 789 de 2002 (Art. 50)",
+      "description": "Certificado suscrito por Revisor Fiscal o Representante Legal."
+    }
+  ],
+  "standard": [
+    {
+      "id": "letter",
+      "title": "Anexo 1 - Carta de Presentación de la Propuesta",
+      "category": "juridico",
+      "mandatory": true,
+      "source": "agent_generated",
+      "template_type": "letter",
+      "filename": "01_Anexo_1_Carta_Presentacion_{process_number}.doc",
+      "legal_basis": "Decreto 1082 de 2015, Art. 2.2.1.1.2.2.1",
+      "description": "Carta formal de postulación con identificación de la empresa y aceptación de pliego."
+    },
+    {
+      "id": "matrix",
+      "title": "Matriz de Capacidad Financiera & RUP",
+      "category": "financiero",
+      "mandatory": true,
+      "source": "agent_generated",
+      "template_type": "matrix",
+      "filename": "02_Matriz_Financiera_RUP_{process_number}.doc",
+      "legal_basis": "Ley 1150 de 2007 (Art. 6)",
+      "description": "Comparativo oficial de liquidez, endeudamiento y experiencia RUP auditada."
+    },
+    {
+      "id": "economy",
+      "title": "Propuesta Económica",
+      "category": "economico",
+      "mandatory": true,
+      "source": "agent_generated",
+      "template_type": "economy",
+      "filename": "03_Propuesta_Economica_{process_number}.doc",
+      "legal_basis": "Manual de Formulación Económica CCE",
+      "description": "Valor confirmado por el proponente. Verifica el desglose de costos y los impuestos solicitados en el formulario oficial."
+    },
+    {
+      "id": "rup_cert",
+      "title": "Certificado RUP Vigente (Cámara de Comercio)",
+      "category": "financiero",
+      "mandatory": true,
+      "source": "user_attached",
+      "filename": "Certificado_RUP_CamaraComercio.pdf",
+      "legal_basis": "Ley 1150 de 2007 (Art. 6)",
+      "description": "Certificado RUP expedido en los últimos 30 días calendario."
+    },
+    {
+      "id": "guarantee_policy",
+      "title": "Garantía de Seriedad de la Oferta (10% - ${guarantee_cop} COP)",
+      "category": "juridico",
+      "mandatory": true,
+      "source": "user_attached",
+      "filename": "Poliza_Seriedad_Oferta_{process_number}.pdf",
+      "legal_basis": "Decreto 1082 de 2015 (Art. 2.2.1.2.3.1.2)",
+      "description": "Póliza de seguros a favor de la entidad por el 10% del presupuesto."
+    },
+    {
+      "id": "parafiscales_cert",
+      "title": "Certificado de Pago de Seguridad Social y Parafiscales",
+      "category": "juridico",
+      "mandatory": true,
+      "source": "user_attached",
+      "filename": "Certificado_Parafiscales_Ley789.pdf",
+      "legal_basis": "Ley 789 de 2002 (Art. 50)",
+      "description": "Paz y salvo de aportes parafiscales de los últimos 6 meses."
+    }
+  ],
+  "works": {
+    "id": "matriz_riesgos_obra",
+    "title": "Matriz de Tipificación y Asignación de Riesgos",
+    "category": "tecnico",
+    "mandatory": true,
+    "source": "agent_generated",
+    "template_type": "risk_matrix",
+    "filename": "04_Matriz_Riesgos_{process_number}.doc",
+    "legal_basis": "Pliego Tipo de Obra Pública",
+    "description": "Matriz de asignación de riesgos de obra pública aceptada por el contratista."
+  },
+  "consulting": {
+    "id": "team_resumes",
+    "title": "Hojas de Vida del Equipo de Trabajo Clave",
+    "category": "tecnico",
+    "mandatory": true,
+    "source": "user_attached",
+    "filename": "Hojas_de_Vida_Equipo_Clave.pdf",
+    "legal_basis": "Criterios Técnicos de Concurso de Méritos",
+    "description": "Soportes de formación y experiencia del personal propuesto."
+  },
+  "signed_formats": {
+    "id": "formatos_firmados",
+    "title": "FORMATOS Diligenciados y Firmados por Representante Legal (PDF)",
+    "category": "juridico",
+    "mandatory": true,
+    "source": "user_attached",
+    "filename": "FORMATOS_Diligenciados_y_Firmados.pdf",
+    "legal_basis": "Requisito Habilitante No Subsanable de Voluntad Jurídica",
+    "description": "Debe descargar los formatos generados por LicitIA, firmarlos y adjuntarlos en PDF."
+  }
+}
