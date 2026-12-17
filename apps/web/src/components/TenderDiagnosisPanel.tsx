@@ -1,9 +1,9 @@
-import { useEffect, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { FileSearch, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
 import { getVaultDocumentKind, isUsableVaultDocument, loadCompanyVault, type VaultDocument } from '../services/companyVaultService';
 import { normalizeProcurementText } from '../services/procurementModalities';
 import {
-  analyzeDiagnosisPages, groupDiagnosisPages, mentionsProcessReference, relatedVaultSupports, verifyCompanySupport,
+  analyzeDiagnosisPages, fetchOfficialTenderPdf, groupDiagnosisPages, mentionsProcessReference, relatedVaultSupports, verifyCompanySupport,
   type CitedRequirement, type CompanyEvidence,
 } from '../services/tenderDiagnosis';
 import { readVaultFile } from '../services/vaultFiles';
@@ -14,6 +14,8 @@ interface Props {
   vaultDocs: VaultDocument[];
   processUrl?: string;
   processNumber: string;
+  sourcePlatform: string;
+  secopId?: string;
   rupExempt: boolean;
   onOpenVault: () => void;
 }
@@ -26,6 +28,9 @@ interface DiagnosisSource {
 interface DiagnosedRequirement extends CitedRequirement {
   source: DiagnosisSource;
 }
+
+const officialResults = new Map<string, { requirements: CitedRequirement[]; notes: string[] }>();
+const MAX_CACHED_RESULTS = 12;
 
 const pendingStyle = 'rounded-full bg-amber-50 px-2 py-1 text-xs font-semibold text-amber-800 dark:bg-amber-950/50 dark:text-amber-300';
 const verifiedStyle = 'rounded-full bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300';
@@ -48,7 +53,7 @@ function openSupport(document: VaultDocument, file: Blob, page?: number) {
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, processUrl, processNumber, rupExempt, onOpenVault }: Props) {
+export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, processUrl, processNumber, sourcePlatform, secopId, rupExempt, onOpenVault }: Props) {
   const [files, setFiles] = useState<File[]>([]);
   const [sources, setSources] = useState<DiagnosisSource[]>([]);
   const [requirements, setRequirements] = useState<DiagnosedRequirement[]>([]);
@@ -56,13 +61,13 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
   const [error, setError] = useState('');
   const [progress, setProgress] = useState('');
   const [analysis, setAnalysis] = useState<AbortController | null>(null);
+  const activeAnalysis = useRef<AbortController | null>(null);
   const [completed, setCompleted] = useState(false);
   const [supports, setSupports] = useState<VaultDocument[]>([]);
   const [parsedSupports, setParsedSupports] = useState<CompanyEvidence[]>([]);
   const [confirmed, setConfirmed] = useState<Record<number, string>>({});
   const [selected, setSelected] = useState<Record<number, string>>({});
 
-  useEffect(() => () => analysis?.abort(), [analysis]);
   useEffect(() => () => sources.forEach(source => URL.revokeObjectURL(source.url)), [sources]);
 
   useEffect(() => {
@@ -110,23 +115,46 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
     setConfirmed({});
   }
 
-  async function runDiagnosis() {
+  const runDiagnosis = useCallback(async (manualFiles?: File[]) => {
+    if (!accountId) return;
+    activeAnalysis.current?.abort();
     const controller = new AbortController();
     const { signal } = controller;
+    activeAnalysis.current = controller;
     setAnalysis(controller);
     setError('');
     setCompleted(false);
     setRequirements([]);
+    setSources([]);
     setNotes([]);
     setSelected({});
     setConfirmed({});
-    const analyzedSources = files.map(file => ({ name: file.name, url: URL.createObjectURL(file) }));
-    setSources(analyzedSources);
     const rows: DiagnosedRequirement[] = [];
     const scanNotes: string[] = [];
+    let interrupted = false;
     try {
+      let inputs = manualFiles;
+      let cacheKey: string | undefined;
+      if (!inputs) {
+        setProgress('Buscando el pliego oficial en SECOP…');
+        const { file, version } = await fetchOfficialTenderPdf({
+          source_platform: sourcePlatform, secop_id: secopId, process_url: processUrl,
+        }, signal);
+        if (version) cacheKey = JSON.stringify([accountId, processNumber, file.name, version]);
+        inputs = [file];
+      }
+      signal.throwIfAborted();
+      const analyzedSources = inputs.map(file => ({ name: file.name, url: URL.createObjectURL(file) }));
+      setSources(analyzedSources);
+      const saved = cacheKey ? officialResults.get(cacheKey) : undefined;
+      if (saved) {
+        setRequirements(saved.requirements.map(requirement => ({ ...requirement, source: analyzedSources[0] })));
+        setNotes(saved.notes);
+        setCompleted(true);
+        return;
+      }
       const { readPdfPages } = await import('../services/pdfPageText');
-      for (const [index, file] of files.entries()) {
+      for (const [index, file] of inputs.entries()) {
         signal.throwIfAborted();
         const source = analyzedSources[index];
         setProgress(`Leyendo ${source.name}…`);
@@ -147,26 +175,44 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
               if (result.incomplete) scanNotes.push(`${source.name} · Revisión parcial en las páginas ${range}.`);
             } catch (failure) {
               signal.throwIfAborted();
+              interrupted = true;
               scanNotes.push(`${source.name} · Páginas ${range}. ${failure instanceof Error ? failure.message : 'Análisis pendiente.'}`);
             }
           }
         } catch (failure) {
           signal.throwIfAborted();
+          interrupted = true;
           scanNotes.push(`${source.name} · ${failure instanceof Error ? failure.message : 'No se pudo leer el PDF.'}`);
         }
+      }
+      if (cacheKey && !interrupted) {
+        if (officialResults.size >= MAX_CACHED_RESULTS) {
+          const oldest = officialResults.keys().next().value;
+          if (oldest) officialResults.delete(oldest);
+        }
+        officialResults.set(cacheKey, {
+          requirements: rows.map(({ source: _source, ...requirement }) => requirement),
+          notes: scanNotes,
+        });
       }
       setRequirements(rows);
       setNotes(scanNotes);
       setCompleted(true);
-    } catch {
-      if (!signal.aborted) setError('No pudimos iniciar la lectura de los PDF. Intenta nuevamente.');
+    } catch (failure) {
+      if (!signal.aborted) setError(failure instanceof Error ? failure.message : 'No pudimos iniciar el diagnóstico.');
     } finally {
       if (!signal.aborted) {
+        activeAnalysis.current = null;
         setAnalysis(null);
         setProgress('');
       }
     }
-  }
+  }, [accountId, processNumber, processUrl, secopId, sourcePlatform]);
+
+  useEffect(() => {
+    if (accountId) void runDiagnosis();
+    return () => activeAnalysis.current?.abort();
+  }, [accountId, runDiagnosis]);
 
   async function showSupport(document: VaultDocument, page?: number) {
     try {
@@ -181,27 +227,36 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <h3 id="diagnosis-title" className="flex items-center gap-2 text-base font-bold"><FileSearch className="h-5 w-5 text-blue-600" /> Diagnóstico del pliego</h3>
-          <p className="text-sm text-slate-600 dark:text-slate-300">Descarga el pliego vigente de SECOP y carga el PDF junto con los anexos o adendas que cambien requisitos.</p>
+          <p className="text-sm text-slate-600 dark:text-slate-300">LicitIA busca el pliego oficial en SECOP y analiza sus requisitos con citas al PDF.</p>
         </div>
         {processUrl && <a href={processUrl} target="_blank" rel="noreferrer" className={linkStyle}>Abrir expediente en SECOP <ExternalLink className="h-3.5 w-3.5" /></a>}
       </div>
 
-      <div className="flex flex-wrap items-center gap-3">
+      {accountId && <div className="flex flex-wrap items-center gap-3">
+        {!analysis && !completed && <button type="button" className={linkStyle} onClick={() => void runDiagnosis()}>
+          Buscar pliego en SECOP
+        </button>}
+        {analysis && <button type="button" className={linkStyle} onClick={() => {
+          analysis.abort();
+          activeAnalysis.current = null;
+          setAnalysis(null);
+          setProgress('');
+        }}>Cancelar</button>}
+      </div>}
+      {accountId && <details className="rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
+        <summary className="cursor-pointer font-semibold">Analizar PDF o anexos manualmente</summary>
+        <div className="mt-3 flex flex-wrap items-center gap-3">
         <label className={`rounded-lg border border-blue-200 px-3 py-2 text-sm font-semibold text-blue-700 focus-within:ring-2 focus-within:ring-blue-500 dark:border-blue-800 dark:text-blue-300 ${analysis || !accountId ? 'opacity-60' : 'cursor-pointer hover:bg-blue-50 dark:hover:bg-blue-950/50'}`}>
           Cargar pliego y anexos PDF
           <input type="file" className="sr-only" accept="application/pdf,.pdf" multiple disabled={Boolean(analysis) || !accountId} onChange={selectFiles} />
         </label>
-        <button type="button" disabled={!files.length || Boolean(analysis) || !accountId} onClick={() => void runDiagnosis()}
+        <button type="button" disabled={!files.length || Boolean(analysis) || !accountId} onClick={() => void runDiagnosis(files)}
           className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50">
           {analysis && <Loader2 className="h-4 w-4 animate-spin" />} Analizar pliego
         </button>
-        {analysis && <button type="button" className={linkStyle} onClick={() => {
-          analysis.abort();
-          setAnalysis(null);
-          setProgress('');
-        }}>Cancelar</button>}
-      </div>
-      {files.length > 0 && <p className="break-words text-xs text-slate-600 dark:text-slate-300">{files.map(file => file.name).join(' · ')}</p>}
+        </div>
+        {files.length > 0 && <p className="mt-2 break-words text-xs text-slate-600 dark:text-slate-300">{files.map(file => file.name).join(' · ')}</p>}
+      </details>}
       {accountId ? <p className="text-xs text-slate-500 dark:text-slate-400">Gemini analiza el texto del pliego y sus anexos. Los soportes de la bóveda se revisan en tu navegador.</p>
         : <p className="text-sm text-slate-600 dark:text-slate-300">Inicia sesión para analizar el pliego y vincular soportes de la empresa.</p>}
       {progress && <p role="status" className="text-sm text-blue-700 dark:text-blue-300">{progress}</p>}
@@ -212,6 +267,9 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
           <h4 className="font-bold">Requisitos identificados ({requirements.length})</h4>
           <button type="button" onClick={onOpenVault} className={linkStyle}>Abrir bóveda documental</button>
         </div>
+        {sources.length === 1 && <a href={sources[0].url} target="_blank" rel="noreferrer" className={linkStyle}>
+          {sources[0].name} <ExternalLink className="h-3.5 w-3.5" />
+        </a>}
         {sources.length > 1 && <p className="text-sm text-slate-600 dark:text-slate-300">Revisa qué versión de cada requisito está vigente en el pliego y las adendas antes de vincular un soporte.</p>}
         {notes.length > 0 && <details className="rounded-lg border border-amber-200 p-3 text-sm dark:border-amber-800" open>
           <summary className="cursor-pointer font-semibold">Por verificar · Páginas pendientes de revisión</summary>
@@ -271,7 +329,7 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
           })}
         </ul>
       </>}
-      {!completed && !analysis && <p className="text-sm"><span className={pendingStyle}>Por verificar</span> El diagnóstico necesita el PDF del proceso.</p>}
+
     </section>
   );
 }

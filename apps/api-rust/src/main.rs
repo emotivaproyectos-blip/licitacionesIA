@@ -48,6 +48,7 @@ fn main() -> ExitCode {
                 "api/v1/secop/audit-documents".into(),
                 "api/v1/rup/extract".into(), "api/v1/rup/upload-extract".into(),
                 "api/v1/proponent-profile/*".into(), "api/v1/secop/tender-diagnosis".into(),
+                "api/v1/secop/tender-diagnosis/source".into(),
                 "api/v1/payments/*".into(), "api/v1/support/send-ticket".into(), "api/v1/alerts/send-digest".into(),
                 "api/v1/intelligence/competitors".into(), "api/v1/intelligence/entities".into(),
                 "api/v1/intelligence/paa".into(),
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
                 r"https?://(localhost|127\.0\.0\.1)(:[0-9]+)?",
             )];
             config.cors.credentials = true;
+            config.cors.exposed_headers.extend([laravel::axum::http::header::CONTENT_DISPOSITION, laravel::axum::http::header::ETAG]);
             config.cors.methods = Allowed::only([
                 "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT",
             ]);

@@ -59,6 +59,34 @@ export function groupDiagnosisPages(pages: PdfTextPage[]): { batches: PdfTextPag
   return { batches, skipped };
 }
 
+export async function fetchOfficialTenderPdf(
+  tender: { source_platform: string; secop_id?: string; process_url?: string },
+  signal: AbortSignal,
+): Promise<{ file: File; version: string | null }> {
+  const { apiAuthorization } = await import('./supabase');
+  const response = await fetch(API_BASE_URL + '/api/v1/secop/tender-diagnosis/source', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...await apiAuthorization() },
+    body: JSON.stringify(tender),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(65_000)]),
+  });
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) throw new Error('Inicia sesión nuevamente para consultar el pliego.');
+    if (response.status === 429) throw new Error('Se alcanzó el límite de consultas de pliegos. Intenta nuevamente en un minuto.');
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === 'string' ? body.detail : 'No pudimos obtener el pliego de SECOP.');
+  }
+  if (response.headers.get('content-type') !== 'application/pdf') {
+    throw new Error('SECOP no devolvió un PDF legible para este pliego.');
+  }
+  const encodedName = response.headers.get('content-disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const name = encodedName ? decodeURIComponent(encodedName) : 'Pliego de SECOP.pdf';
+  return {
+    file: new File([await response.blob()], name, { type: 'application/pdf' }),
+    version: response.headers.get('etag'),
+  };
+}
+
 export async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortSignal): Promise<DiagnosisBatchResult> {
   const { apiAuthorization } = await import('./supabase');
   const response = await fetch(`${API_BASE_URL}/api/v1/secop/tender-diagnosis`, {

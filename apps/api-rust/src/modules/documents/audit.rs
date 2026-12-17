@@ -1,22 +1,23 @@
-use std::{error::Error, sync::Arc, time::Instant};
+use std::{error::Error, sync::Arc, time::{Duration, Instant}};
 
 use jiff::ZonedDateTime;
 use laravel::{
     axum::{Json, extract::Request as RawRequest, http::StatusCode, response::{IntoResponse, Response}},
     config::Env,
-    http::{Request, layer},
+    http::{Request, layer, middleware::Timeout},
     prelude::Router,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tower_http::compression::{CompressionLayer, predicate::SizeAbove};
 
 use crate::core::{
     analysis::{AnalysisServices, timed_response},
     query::query_errors,
     rate_limiter::{Principal, RateLimiter},
-    request_body::{json_truthy, read_body},
+    request_body::{body_object, detail, json_truthy, read_body},
 };
-use super::{catalog::{self, Source}, dossier_source::DossierSource};
+use super::{catalog::{self, Source}, dossier_source::{DossierSource, PdfError}};
 
 const BODY_LIMIT: usize = 64 * 1024;
 
@@ -24,11 +25,42 @@ pub(crate) struct DocumentAudit {
     services: Arc<AnalysisServices>,
     source: DossierSource,
     ip_quota: RateLimiter,
+    source_quota: RateLimiter,
+    source_downloads: tokio::sync::Semaphore,
 }
 
 impl DocumentAudit {
     pub(crate) fn new(env: &Env, services: Arc<AnalysisServices>, use_redis: bool) -> Result<Self, Box<dyn Error>> {
-        Ok(Self { services, source: DossierSource::new(env)?, ip_quota: RateLimiter::new("audit", use_redis).with_limit(30) })
+        Ok(Self {
+            services,
+            source: DossierSource::new(env)?,
+            ip_quota: RateLimiter::new("audit", use_redis).with_limit(30),
+            source_quota: RateLimiter::new("official_tender_pdf", use_redis).with_limit(12),
+            source_downloads: tokio::sync::Semaphore::new(4),
+        })
+    }
+
+    async fn official_pdf(&self, request: Request) -> Result<Response, Response> {
+        let bearer = request.bearer_token().map(str::to_owned);
+        let body = body_object(read_body(request, 8 * 1024).await?)?;
+        let account = self.services.access.require_account(bearer.as_deref()).await?;
+        self.source_quota.enforce(Principal::Account(account)).await?;
+        let field = |name| body.get(name).and_then(Value::as_str).unwrap_or_default();
+        let _download = self.source_downloads.try_acquire().map_err(|_| {
+            detail(StatusCode::SERVICE_UNAVAILABLE, "Hay varias consultas de pliegos en curso. Intenta nuevamente.")
+        })?;
+        let fetch = self.source.official_pdf(field("source_platform"), field("process_url"), field("secop_id"));
+        let pdf = tokio::time::timeout(Duration::from_secs(22), fetch).await
+            .map_err(|_| pdf_error(PdfError::Unavailable))?.map_err(pdf_error)?;
+        let filename = url::form_urlencoded::byte_serialize(pdf.name.as_bytes()).collect::<String>().replace('+', "%20");
+        let document_version = format!("\"{}\"", hex::encode(Sha256::digest(&pdf.contents)));
+        Ok(([
+            ("content-type", "application/pdf".to_owned()),
+            ("content-disposition", format!("attachment; filename*=UTF-8''{filename}")),
+            ("cache-control", "no-store".to_owned()),
+            ("x-content-type-options", "nosniff".to_owned()),
+            ("etag", document_version),
+        ], pdf.contents).into_response())
     }
 
     async fn run(&self, request: Request) -> Result<Response, Response> {
@@ -86,7 +118,24 @@ impl DocumentAudit {
     }
 }
 
+fn pdf_error(error: PdfError) -> Response {
+    let (status, message) = match error {
+        PdfError::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "La descarga automática está disponible para SECOP II. Para este expediente, puedes cargar el PDF manualmente."),
+        PdfError::InvalidNotice => (StatusCode::UNPROCESSABLE_ENTITY, "La ficha no contiene un identificador válido del expediente de SECOP II."),
+        PdfError::NotPublished => (StatusCode::NOT_FOUND, "SECOP II no muestra un pliego o invitación pública en PDF en este expediente."),
+        PdfError::Unavailable => (StatusCode::BAD_GATEWAY, "SECOP II no permitió consultar el documento en este momento. Intenta nuevamente o carga el PDF."),
+        PdfError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "El pliego oficial supera los 15 MB. Puedes cargar manualmente una copia PDF más ligera."),
+        PdfError::NotPdf => (StatusCode::UNPROCESSABLE_ENTITY, "SECOP II no devolvió un PDF legible para el pliego publicado."),
+    };
+    detail(status, message)
+}
+
 pub(crate) fn routes(router: &mut Router, auditor: Arc<DocumentAudit>) {
+    let source = auditor.clone();
+    router.post("/secop/tender-diagnosis/source", move |request: RawRequest| {
+        let source = source.clone();
+        async move { source.official_pdf(Request::from_http(request)).await.unwrap_or_else(|response| response) }
+    }).middleware(Timeout::none());
     router.post("/secop/audit-documents", move |request: RawRequest| {
         let auditor = auditor.clone();
         async move {

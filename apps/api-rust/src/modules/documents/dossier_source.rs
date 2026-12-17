@@ -1,7 +1,10 @@
-use std::{error::Error, sync::LazyLock};
+use std::{cmp::Reverse, error::Error, sync::LazyLock};
 
-use laravel::{config::Env, http::client::Client, time::ToSpan};
+use futures_util::StreamExt;
+
+use laravel::{config::Env, http::client::{Client, StreamedResponse}, time::ToSpan};
 use regex::Regex;
+use serde::Deserialize;
 use url::{Url, form_urlencoded};
 
 static NOTICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\ACO1\.NTC\.[0-9]{1,20}\z").unwrap());
@@ -10,8 +13,60 @@ static FILENAMES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[A-Za-z0-9_\-\s.()]+\.(?:pdf|docx?|xlsx?|zip|rar)").unwrap()
 });
 
+const SECOP_II_HOST: &str = "community.secop.gov.co";
+const DATA_HOST: &str = "www.datos.gov.co";
+const PROCESSES_PATH: &str = "/resource/p6dx-8zbt.json";
+const DOCUMENTS_PATH: &str = "/resource/dmgg-8hin.json";
+static REQUEST_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\ACO1\.REQ\.[0-9]{1,20}\z").unwrap());
+static PORTFOLIO_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\ACO1\.BDOS\.[0-9]{1,20}\z").unwrap());
+const NOTICE_PATH: &str = "/Public/Tendering/OpportunityDetail/Index";
+const ARCHIVE_PATH: &str = "/Public/Archive/RetrieveFile/Index";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+const MAX_NOTICE_BYTES: usize = 6 * 1024 * 1024;
+const MAX_PDF_BYTES: usize = 15 * 1024 * 1024;
+
+static DOCUMENT_ROW: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r#"(?is)<tr\b[^>]*\bid=["']grdGridDocumentList_tr\d+["'][^>]*>(.*?)</tr\s*>"#
+).unwrap());
+static DOCUMENT_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r#"(?is)<span\b[^>]*\bid=["']tdColumnDocumentNameP2Gen_spnDocumentName_\d+["'][^>]*>([^<]{1,240})</span\s*>"#
+).unwrap());
+static DOCUMENT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r#"(?i)/Public/Tendering/OpportunityDetail/DownloadFile['"]\s*\+\s*['"]\?['"]\s*\+\s*['"]documentFileId=['"]\s*\+\s*['"]([0-9]{1,20})['"]"#
+).unwrap());
+
+pub(super) struct OfficialPdf {
+    pub(super) name: String,
+    pub(super) contents: Vec<u8>,
+}
+
+pub(super) enum PdfError {
+    Unsupported,
+    InvalidNotice,
+    NotPublished,
+    Unavailable,
+    TooLarge,
+    NotPdf,
+}
+
+#[derive(Deserialize)]
+struct ProcessRecord {
+    id_del_portafolio: String,
+    urlproceso: Option<ProcessUrl>,
+}
+
+#[derive(Deserialize)]
+struct ProcessUrl { url: String }
+
+#[derive(Deserialize)]
+struct ArchiveRecord {
+    id_documento: String,
+    nombre_archivo: String,
+}
+
 pub(super) struct DossierSource {
     client: Client,
+    data_token: Option<String>,
     fixture_origin: Option<Url>,
 }
 
@@ -27,12 +82,13 @@ impl DossierSource {
         }
         let client = Client::for_provider().configure_transport(|transport| transport.no_proxy())
             .timeout(8.seconds()).connect_timeout(8.seconds());
-        Ok(Self { client, fixture_origin })
+        let data_token = env.get::<String>("SOCRATA_APP_TOKEN").filter(|value| !value.trim().is_empty());
+        Ok(Self { client, fixture_origin, data_token })
     }
 
     pub(super) async fn files(&self, platform: &str, advertised_url: &str, references: [&str; 2]) -> (Vec<String>, String) {
         let (host, alternate_host, path, parameter, pattern) = match platform {
-            "SECOP_II" => ("community.secop.gov.co", None, "/Public/Tendering/OpportunityDetail/Index", "noticeUID", &*NOTICE),
+            "SECOP_II" => (SECOP_II_HOST, None, NOTICE_PATH, "noticeUID", &*NOTICE),
             "SECOP_I" => ("www.contratos.gov.co", Some("contratos.gov.co"), "/consultas/detalleProceso.do", "numConstancia", &*RECORD),
             _ => return (Vec::new(), String::new()),
         };
@@ -42,14 +98,10 @@ impl DossierSource {
             }).find(|reference| pattern.is_match(reference)).map(str::to_owned)
         });
         let Some(identifier) = identifier else { return (Vec::new(), String::new()) };
-        let target = if let Some(origin) = &self.fixture_origin {
-            format!("{}{path}?{parameter}={identifier}", origin.as_str().trim_end_matches('/'))
-        } else {
-            format!("https://{host}{path}?{parameter}={identifier}")
-        };
+        let target = self.target(host, path, &[(parameter, &identifier)]);
         let notice = if platform == "SECOP_II" { identifier } else { String::new() };
         let response = self.client.get(target)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .header("User-Agent", USER_AGENT)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .header("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
             .await;
@@ -66,6 +118,167 @@ impl DossierSource {
                 .iter().any(|asset| lowercase.contains(asset)) && seen.insert(*filename)
         }).map(str::to_owned).collect();
         (files, notice)
+    }
+
+    fn target(&self, host: &str, path: &str, query: &[(&str, &str)]) -> Url {
+        let mut url = self.fixture_origin.clone().unwrap_or_else(|| Url::parse(&format!("https://{host}")).unwrap());
+        url.set_path(path);
+        url.query_pairs_mut().extend_pairs(query);
+        url
+    }
+
+    async fn fetch_public(&self, url: Url, accept: &'static str) -> Result<StreamedResponse, PdfError> {
+        let path = url.path().to_owned();
+        let token = self.data_token.as_deref().filter(|_| url.host_str() == Some(DATA_HOST));
+        let mut request = self.client.get(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", accept)
+            .header("Accept-Language", "es-CO,es;q=0.9");
+        if let Some(token) = token { request = request.header("X-App-Token", token.trim()); }
+        let response = request.stream().await.map_err(|_| {
+            eprintln!("SECOP document source: connection failed for {path}");
+            PdfError::Unavailable
+        })?;
+        match response.status().as_u16() {
+            200 => Ok(response),
+            404 | 410 => Err(PdfError::NotPublished),
+            status => {
+                eprintln!("SECOP document source: HTTP {status} for {path}");
+                Err(PdfError::Unavailable)
+            }
+        }
+    }
+
+    pub(super) async fn official_pdf(&self, platform: &str, process_url: &str, secop_id: &str) -> Result<OfficialPdf, PdfError> {
+        if platform != "SECOP_II" {
+            return Err(PdfError::Unsupported);
+        }
+        let notice = advertised_id(process_url, SECOP_II_HOST, None, NOTICE_PATH, "noticeUID", &NOTICE)
+            .or_else(|| NOTICE.is_match(secop_id).then(|| secop_id.to_owned()));
+        let request_id = REQUEST_ID.is_match(secop_id).then_some(secop_id);
+        if notice.is_none() && request_id.is_none() {
+            return Err(PdfError::InvalidNotice);
+        }
+
+        let listing = match notice.as_deref() {
+            Some(id) => self.notice_document(id).await,
+            None => Err(PdfError::NotPublished),
+        };
+        let (name, document_id) = match (listing, request_id) {
+            (Ok(document), _) => document,
+            (Err(listing_error), Some(id)) => match self.catalog_document(id, notice.as_deref()).await {
+                Ok(document) => document,
+                Err(PdfError::NotPublished) => return Err(listing_error),
+                Err(error) => return Err(error),
+            },
+            (Err(error), None) => return Err(error),
+        };
+        // The numeric ID comes from the notice or the matching open data record.
+        let archive = self.target(SECOP_II_HOST, ARCHIVE_PATH, &[
+            ("DocumentId", &document_id), ("InCommunity", "False"), ("InPaymentGateway", "False"),
+        ]);
+        let pdf = self.fetch_public(archive, "application/pdf,application/octet-stream").await?;
+        let contents = limited_body(pdf, MAX_PDF_BYTES).await?;
+        if !contents[..contents.len().min(1024)].windows(5).any(|header| header == b"%PDF-") {
+            return Err(PdfError::NotPdf);
+        }
+        Ok(OfficialPdf { name, contents })
+    }
+
+    async fn notice_document(&self, notice: &str) -> Result<(String, String), PdfError> {
+        let index = self.target(SECOP_II_HOST, NOTICE_PATH, &[("noticeUID", notice)]);
+        let page = self.fetch_public(index, "text/html,application/xhtml+xml").await?;
+        let html = limited_body(page, MAX_NOTICE_BYTES).await.map_err(|_| PdfError::Unavailable)?;
+        official_document(&String::from_utf8_lossy(&html))
+            .map(|(name, id)| (name, id.to_owned())).ok_or(PdfError::NotPublished)
+    }
+
+    async fn catalog_document(&self, id: &str, notice: Option<&str>) -> Result<(String, String), PdfError> {
+        let lookup = self.target(DATA_HOST, PROCESSES_PATH, &[
+            ("id_del_proceso", id), ("$select", "id_del_portafolio,urlproceso"), ("$limit", "2"),
+        ]);
+        let records: Vec<ProcessRecord> = self.catalog_rows(lookup).await?;
+        let [record] = records.as_slice() else { return Err(PdfError::NotPublished) };
+        if !PORTFOLIO_ID.is_match(&record.id_del_portafolio) || notice.is_some_and(|notice| {
+            record.urlproceso.as_ref()
+                .and_then(|url| advertised_id(&url.url, SECOP_II_HOST, None, NOTICE_PATH, "noticeUID", &NOTICE))
+                .as_deref() != Some(notice)
+        }) {
+            return Err(PdfError::NotPublished);
+        }
+
+        let attachments = self.target(DATA_HOST, DOCUMENTS_PATH, &[
+            ("proceso", &record.id_del_portafolio),
+            ("$select", "id_documento,nombre_archivo"),
+            ("$where", "lower(extensi_n) = 'pdf' AND (lower(nombre_archivo) like '%pliego%' OR lower(nombre_archivo) like '%documento%base%' OR lower(nombre_archivo) like '%invita%')"),
+            ("$order", "fecha_carga DESC,id_documento DESC"), ("$limit", "100"),
+        ]);
+        let rows: Vec<ArchiveRecord> = self.catalog_rows(attachments).await?;
+        rows.into_iter().filter_map(|row| {
+            if !(1..=20).contains(&row.id_documento.len()) || !row.id_documento.bytes().all(|digit| digit.is_ascii_digit()) {
+                return None;
+            }
+            Some((Reverse(pliego_priority(&row.nombre_archivo)?), row))
+        }).min_by_key(|(priority, _)| *priority)
+            .map(|(_, row)| (row.nombre_archivo, row.id_documento)).ok_or(PdfError::NotPublished)
+    }
+
+    async fn catalog_rows<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T, PdfError> {
+        let response = self.fetch_public(url, "application/json").await?;
+        let body = limited_body(response, 512 * 1024).await?;
+        serde_json::from_slice(&body).map_err(|_| PdfError::Unavailable)
+    }
+}
+
+async fn limited_body(response: StreamedResponse, max: usize) -> Result<Vec<u8>, PdfError> {
+    if response.header("content-length").and_then(|size| size.parse::<usize>().ok()).is_some_and(|size| size > max) {
+        return Err(PdfError::TooLarge);
+    }
+    let mut chunks = response.chunks();
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| PdfError::Unavailable)?;
+        if chunk.len() > max - body.len() {
+            return Err(PdfError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn official_document(html: &str) -> Option<(String, &str)> {
+    DOCUMENT_ROW.captures_iter(html).filter_map(|row| {
+        let row = row.get(1)?.as_str();
+        let raw = DOCUMENT_NAME.captures(row)?.get(1)?.as_str().trim();
+        let name = raw.replace("&amp;", "&").replace("&nbsp;", " ").replace("&#160;", " ")
+            .replace("&#243;", "ó").replace("&#211;", "Ó");
+        let priority = pliego_priority(&name)?;
+        let id = DOCUMENT_ID.captures(row)?.get(1)?.as_str();
+        Some((priority, name, id))
+    }).max_by_key(|(priority, _, _)| *priority).map(|(_, name, id)| (name, id))
+}
+
+fn pliego_priority(name: &str) -> Option<u8> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    if !extension.eq_ignore_ascii_case("pdf") { return None; }
+    let name = crate::modules::secop::invitations::normalize(stem);
+    let words: Vec<_> = name.split_whitespace().collect();
+    let has = |choices: &[&str]| choices.iter().any(|word| words.contains(word));
+    if has(&["anexo", "anexos", "adenda", "adendas", "observacion", "observaciones", "respuesta",
+        "respuestas", "resolucion", "acta", "estudio", "estudios", "cronograma", "aviso"]) {
+        return None;
+    }
+    let is_pliego = has(&["pliego", "pliegos", "prepliego"]) || name.contains("documento base");
+    if is_pliego && has(&["definitivo", "definitivos", "final"]) {
+        Some(4)
+    } else if is_pliego && has(&["proyecto", "borrador", "prepliego"]) {
+        Some(1)
+    } else if is_pliego {
+        Some(3)
+    } else if name.contains("invitacion publica") || name.contains("invitacion a ofertar") {
+        Some(2)
+    } else {
+        None
     }
 }
 
@@ -92,4 +305,24 @@ fn advertised_id(url: &str, host: &str, alternate_host: Option<&str>, path: &str
         return None;
     }
     Some(id.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_the_definitive_pdf_and_its_own_archive_id() {
+        let row = |index: usize, name: &str, id: usize| format!(r#"
+            <tr id="grdGridDocumentList_tr{index}">
+                <td><span id="tdColumnDocumentNameP2Gen_spnDocumentName_{index}">{name}</span></td>
+                <td><a onclick="getAction('/Public/Tendering/OpportunityDetail/DownloadFile' + '?' + 'documentFileId=' + '{id}' + '&mkey=ignored',true)">Download</a></td>
+            </tr>"#);
+        let draft = row(0, "PROYECTO PLIEGO DE CONDICIONES.pdf", 10);
+        let definitive = row(1, "PLIEGO DEFINITIVO LP 002 2026.PDF", 20);
+        let excluded = row(2, "RESPUESTA A OBSERVACIONES AL PLIEGO DEFINITIVO.pdf", 30);
+        assert_eq!(official_document(&format!("{draft}{definitive}{excluded}")),
+                   Some(("PLIEGO DEFINITIVO LP 002 2026.PDF".to_owned(), "20")));
+        assert!(official_document(&excluded).is_none());
+    }
 }

@@ -707,6 +707,8 @@ export function TenderDetailDrawer({
               vaultDocs={vaultDocs}
               processUrl={tender.process_url}
               processNumber={tender.process_number || tender.secop_id || ''}
+              sourcePlatform={tender.source_platform}
+              secopId={tender.secop_id}
               rupExempt={Boolean(rupExempt)}
               onOpenVault={onOpenVault}
             />
