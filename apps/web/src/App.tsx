@@ -120,7 +120,10 @@ import {
 import { RequiredDossierDoc, AttachedFileInfo, getTenderRequiredDocuments } from './services/dossierGenerator';
 import { isValidOfferPrice } from './services/offerPricing';
 import { getRupExemptModality } from './services/procurementModalities';
-import { supabase, signOutUser, getUserProfile, getCurrentUser } from './services/supabase';
+import {
+  supabase, signOutUser, getUserProfile, getCurrentUser,
+  hasPendingProponentOnboarding, setPendingProponentOnboarding,
+} from './services/supabase';
 import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { 
   TenderDTO, 
@@ -373,7 +376,8 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   // ESTADO AUTHENTICACIÓN Y ONBOARDING RUP
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authInitialTab, setAuthInitialTab] = useState<'login' | 'signup' | 'magic'>('login');
-  const [isOnboardingOpen, setIsOnboardingOpen] = useState(startOnboarding);
+  const verifiedEmail = account?.email_confirmed_at ? account.email : undefined;
+  const [onboardingRoute, setOnboardingRoute] = useState<'select' | 'without_rup' | null>(null);
   const [userSession, setUserSession] = useState<{
     email: string; companyName?: string; organizationId?: string; department?: string; role?: string;
   } | null>(account ? { email: account.email ?? '' } : null);
@@ -494,8 +498,26 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   }, [accountId]);
 
   useEffect(() => {
-    if (startOnboarding) setIsOnboardingOpen(true);
-  }, [startOnboarding]);
+    if (accountId && verifiedEmail && (startOnboarding || hasPendingProponentOnboarding(accountId))) {
+      setOnboardingRoute('select');
+    }
+  }, [accountId, startOnboarding, verifiedEmail]);
+
+  const closeOnboarding = () => {
+    if (accountId) setPendingProponentOnboarding(accountId, false);
+    setOnboardingRoute(null);
+  };
+
+  const completeOnboarding = (profile: CompanyProfile) => {
+    setCompany(profile);
+    setFormCompany(profile);
+    storeCompanyProfile(profile);
+    closeOnboarding();
+    if (profile.onboarding_route === 'without_rup_minima_cuantia') {
+      setModalityFilter('minima_cuantia');
+      loadOfficialTenders(undefined, false, 'SECOP_II', 'minima_cuantia');
+    }
+  };
 
   useEffect(() => {
     if (!account) return;
@@ -508,9 +530,9 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
       const organizationId = profile?.organization ? profile.organization_id : undefined;
       setUserSession({ email: account.email ?? '', companyName: name, organizationId,
         department: profile?.organization?.department, role: profile?.role });
-      const applyCompany = (previous: CompanyProfile) => ({
+      const applyCompany = (previous: CompanyProfile) => previous.onboarding_route ? previous : {
         ...previous, name: name || previous.name, nit: nit || previous.nit,
-      });
+      };
       setCompany(applyCompany);
       setFormCompany(applyCompany);
       if (organizationId) {
@@ -1300,6 +1322,19 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     });
   }, [draftKey]);
 
+  const onboardingWizard = verifiedEmail && onboardingRoute && (
+    <OnboardingWizard
+      isOpen
+      accountId={accountId}
+      initialRoute={onboardingRoute}
+      initialCompanyName={company.name}
+      initialNit={company.nit}
+      initialEmail={verifiedEmail}
+      onClose={closeOnboarding}
+      onComplete={completeOnboarding}
+    />
+  );
+
   if (currentView === 'privacy') {
     return (
       <div className={isDarkMode ? 'dark' : 'light'}>
@@ -1374,24 +1409,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           onSuccess={onAuthenticated}
         />
 
-        {/* ASISTENTE ONBOARDING RUP CON CARGA DE PDF */}
-        <OnboardingWizard
-          isOpen={isOnboardingOpen}
-          accountId={accountId}
-          onClose={() => setIsOnboardingOpen(false)}
-          initialCompanyName={company.name}
-          initialNit={company.nit}
-          onComplete={(newCompanyData) => {
-            setCompany(newCompanyData);
-            setFormCompany(newCompanyData);
-            storeCompanyProfile(newCompanyData);
-            setIsOnboardingOpen(false);
-            if (newCompanyData.onboarding_route === 'without_rup_minima_cuantia') {
-              setModalityFilter('minima_cuantia');
-              loadOfficialTenders(undefined, false, 'SECOP_II', 'minima_cuantia');
-            }
-          }}
-        />
+        {onboardingWizard}
 
         {/* MODAL DE SUSCRIPCIONES Y PAGOS */}
         <SubscriptionModal
@@ -1874,6 +1892,19 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
               </button>
             </div>
 
+            {verifiedEmail && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCompanyModal(false);
+                  setOnboardingRoute('without_rup');
+                }}
+                className="rounded-lg border border-blue-200 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50 dark:border-blue-900 dark:text-blue-300 dark:hover:bg-blue-950"
+              >
+                Ficha del proponente para mínima cuantía
+              </button>
+            )}
+
             <form onSubmit={handleSaveCompany} className="space-y-4 text-xs">
               
               {/* DATOS GENERALES */}
@@ -2108,24 +2139,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         onSuccess={onAuthenticated}
       />
 
-      {/* ASISTENTE ONBOARDING RUP CON CARGA DE PDF */}
-      <OnboardingWizard
-        isOpen={isOnboardingOpen}
-          accountId={accountId}
-        onClose={() => setIsOnboardingOpen(false)}
-        initialCompanyName={company.name}
-        initialNit={company.nit}
-        onComplete={(newCompanyData) => {
-          setCompany(newCompanyData);
-          setFormCompany(newCompanyData);
-          storeCompanyProfile(newCompanyData);
-          setIsOnboardingOpen(false);
-          if (newCompanyData.onboarding_route === 'without_rup_minima_cuantia') {
-            setModalityFilter('minima_cuantia');
-            loadOfficialTenders(undefined, false, 'SECOP_II', 'minima_cuantia');
-          }
-        }}
-      />
+      {onboardingWizard}
 
       {/* MODAL DE SUSCRIPCIONES Y PAGOS WOMPI SAAS */}
       <SubscriptionModal

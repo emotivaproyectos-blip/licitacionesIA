@@ -36,6 +36,24 @@ export async function signUpWithEmail(email: string, password: string, companyNa
   return data;
 }
 
+export function setPendingProponentOnboarding(userId: string, pending: boolean): void {
+  const key = 'licitia_onboarding_pending:' + userId;
+  try {
+    if (pending) localStorage.setItem(key, '1');
+    else localStorage.removeItem(key);
+  } catch {
+    // La ficha también está disponible en la configuración de la cuenta.
+  }
+}
+
+export function hasPendingProponentOnboarding(userId: string): boolean {
+  try {
+    return localStorage.getItem('licitia_onboarding_pending:' + userId) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export async function sendMagicLink(email: string) {
   const { data, error } = await supabase.auth.signInWithOtp({
     email,

@@ -16,7 +16,8 @@ import {
 } from 'lucide-react';
 import { 
   signInWithEmail, 
-  signUpWithEmail, 
+  signUpWithEmail,
+  setPendingProponentOnboarding,
   sendMagicLink, 
   signInWithGoogle 
 } from '../services/supabase';
@@ -109,9 +110,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         if (!session) throw new Error('La cuenta aún no tiene una sesión activa.');
         onSuccess(session.user, false);
       } else if (tab === 'signup') {
-        const { session } = await signUpWithEmail(email, password, companyName, nit);
-        if (session) onSuccess(session.user, true);
-        else setMagicSent(true);
+        const { session, user } = await signUpWithEmail(email, password, companyName, nit);
+        if (session) {
+          onSuccess(session.user, true);
+        } else {
+          if (user?.identities?.length) setPendingProponentOnboarding(user.id, true);
+          setMagicSent(true);
+        }
       } else if (tab === 'magic') {
         await sendMagicLink(email);
         setMagicSent(true);

@@ -946,186 +946,24 @@ export interface TenderQueryResponseDTO {
   error_detail?: string;
 }
 
-/**
- * Consulta al Asistente de Pliegos y Normativa (Backend FastAPI + Gemini o Motor de Reglas Jurídicas CCE)
- */
+/** Consulta al asistente de pliegos con la ficha seleccionada. */
 export async function queryTenderAssistant(payload: TenderQueryPayload): Promise<TenderQueryResponseDTO> {
-  // 1. Intentar llamar al backend de FastAPI con IA real (Gemini)
-  try {
-    const res = await fetch(`${API_BASE_URL}/api/v1/chat/tender-query`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...await (await import('./supabase')).apiAuthorization() },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000)
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.answer) {
-        return data;
-      }
-    }
-    if ([401, 403, 429].includes(res.status)) {
-      const { detail } = await res.json();
-      const answer = typeof detail === 'string' ? detail : 'Se alcanzó el límite de consultas. Intenta más tarde.';
-      return { answer, model_used: 'LicitIA', provider: 'LicitIA', success: false };
-    }
-  } catch (backendError) {
-    console.info('[Legal Assistant Client] Backend API no disponible, ejecutando Motor Contextual de Normativa CCE en cliente.');
+  const res = await fetch(API_BASE_URL + '/api/v1/chat/tender-query', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...await (await import('./supabase')).apiAuthorization() },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (res.ok) {
+    const data: TenderQueryResponseDTO = await res.json();
+    if (typeof data.answer === 'string' && data.answer.trim()) return data;
   }
-
-  // 2. Motor Contextual de Análisis Jurídico y Técnico en Cliente (Normativa Colombiana: Ley 80, Ley 1150, Decreto 1082)
-  const answer = generateContextualLegalResponse(payload);
-  return {
-    answer,
-    model_used: 'licitia-legal-expert-rules',
-    provider: 'colombia-compra-eficiente-rag',
-    success: true
-  };
-}
-
-function generateContextualLegalResponse(payload: TenderQueryPayload): string {
-  const q = (payload.query || '').toLowerCase();
-  const t = payload.tender_data || {};
-  const c = payload.company_profile || {};
-
-  const processNum = t.process_number || t.secop_id || 'este proceso';
-  const entity = t.entity_name || 'la Entidad Estatal';
-  const platform = t.source_platform === 'SECOP_I' ? 'SECOP I (contratos.gov.co)' : 'SECOP II';
-  const budgetCop = t.budget_cop || 0;
-  const budgetFormatted = budgetCop >= 1000000 ? `$${(budgetCop / 1000000).toFixed(0)}M COP` : `$${budgetCop.toLocaleString()} COP`;
-  const budgetSmmlv = t.budget_smmlv || 0;
-  const closingDate = formatFriendlyDate(t.closing_date);
-
-  const minLiq = t.min_liquidity_required || 1.5;
-  const maxDebt = (t.max_debt_allowed || 0.50) * 100;
-  const minSmmlv = t.min_smmlv_required || 100;
-  const reqUnspsc = (t.required_unspsc || t.unspsc_codes || ['80101500']).join(', ');
-
-  const compName = c.name || 'Tu Empresa';
-  const compLiq = c.current_liabilities > 0 ? (c.current_assets / c.current_liabilities).toFixed(2) : '0.00';
-  const compDebt = c.total_assets > 0 ? ((c.total_liabilities / c.total_assets) * 100).toFixed(1) : '0.0';
-  const compSmmlv = c.smmlv_experience || 0;
-  const compUnspsc = Array.isArray(c.unspsc_codes) ? c.unspsc_codes.join(', ') : '';
-
-  // CASO 1: Uniones Temporales, Consorcios y Proponentes Plurales
-  if (q.includes('union temporal') || q.includes('unión temporal') || q.includes('consorcio') || q.includes('asociar') || q.includes('socio') || q.includes('plural')) {
-    return `### 📌 1. Respuesta Directa
-**Sí, es totalmente viable participar en Unión Temporal (UT) o Consorcio** para el proceso **${processNum}** ante **${entity}**. La legislación colombiana garantiza la libre asociación empresarial para complementar capacidades financieras, técnicas y jurídicas.
-
-### ⚖️ 2. Fundamento Jurídico & Pliego
-* **Artículo 7° de la Ley 80 de 1993:** Faculta a dos o más personas naturales o jurídicas para presentar conjuntamente una propuesta. En la Unión Temporal, los términos y extensión de la responsabilidad se determinan según el porcentaje de participación en la ejecución.
-* **Manual de Proponentes Plurales de Colombia Compra Eficiente (CCE):** Los indicadores financieros (Liquidez $\\ge ${minLiq.toFixed(2)}$ y Endeudamiento $\\le ${maxDebt.toFixed(0)}\\%$) se evalúan sumando ponderadamente los balances de los integrantes.
-* **Acreditación RUP (Decreto 1082 de 2015):** La experiencia se acumula sumando los contratos válidos inscritos en el RUP de cada uno de los consorciados bajo los códigos solicitados (**${reqUnspsc}**).
-
-### 📊 3. Análisis frente a tu Empresa (${compName})
-* **Tu Estado Financiero:** Liquidez actual de **${compLiq}** y Endeudamiento del **${compDebt}%**.
-* **Tu Experiencia:** Acreditas **${compSmmlv} SMMLV** frente a los **${minSmmlv} SMMLV** exigidos en este pliego.
-* **Estrategia de Ponderación:** Si requieres reforzar algún índice o sumar experiencia RUP, puedes ceder entre un **20% y 49%** de participación a un socio estratégico con solidez en los faltantes.
-
-### 💡 4. Recomendación Táctica de Postulación
-1. Elaborar el **Documento de Constitución de Unión Temporal** fijando con claridad el representante legal y las obligaciones específicas de cada parte.
-2. Exigir al socio su **Certificado RUP Vigente** y verificar que los estados financieros reportados ante Cámara de Comercio no desmejoren los índices consolidados antes del cierre (**${closingDate}**).`;
+  if ([401, 403, 429].includes(res.status)) {
+    const { detail } = await res.json().catch(() => ({}));
+    const answer = typeof detail === 'string' ? detail : 'No se pudo consultar el asistente. Intenta nuevamente.';
+    return { answer, model_used: 'LicitIA', provider: 'LicitIA', success: false };
   }
-
-  // CASO 2: Subsanabilidad, Documentos y Causales de Rechazo
-  if (q.includes('subsanar') || q.includes('subsanable') || q.includes('rechazo') || q.includes('descalificar') || q.includes('documento')) {
-    return `### 📌 1. Respuesta Directa
-En el proceso **${processNum}**, **todos los requisitos que no otorguen puntaje son estrictamente subsanables** (capacidad jurídica, financiera y experiencia habilitante). Ninguna entidad pública en Colombia puede rechazar una oferta por formalismos no determinantes sin previo requerimiento de subsanación.
-
-### ⚖️ 2. Fundamento Jurídico & Pliego
-* **Artículo 5° de la Ley 1150 de 2007 (modificado por Ley 1882 de 2018):** Establece el principio general de subsanabilidad. La ausencia de requisitos o la falta de documentos que verifiquen las condiciones del proponente podrán ser aportados hasta el término de traslado del informe de evaluación.
-* **Prohibición Expresa:** La entidad no puede solicitar documentos que no hayan sido exigidos expresamente en el pliego de condiciones publicado en **${platform}**.
-* **Causales Taxativas de Rechazo:** Solo procede el rechazo por inhabilidades/incompatibilidades (Art. 8 Ley 80/93), no subsanar en el plazo legal, o presentar propuestas económicas artificialmente bajas o que superen el presupuesto oficial (**${budgetFormatted}**).
-
-### 📊 3. Análisis frente a tu Empresa (${compName})
-* Si al radicar tu oferta falta algún anexo menor (carta de presentación, certificación bancaria o certificado parafiscal), la entidad está obligada a concederte término para allegarlo.
-* La experiencia inscrita en el RUP debe estar en firme antes de la presentación de la oferta.
-
-### 💡 4. Recomendación Táctica de Postulación
-1. Prepara con antelación el **Certificado de Pago de Seguridad Social y Parafiscales** firmado por Revisor Fiscal o Representante Legal (Art. 50 Ley 789/2002).
-2. Monitorea los requerimientos de la entidad en **${platform}** durante el informe de evaluación preliminar para responder dentro del término fijado.`;
-  }
-
-  // CASO 3: Experiencia RUP, Códigos UNSPSC y SMMLV
-  if (q.includes('experiencia') || q.includes('rup') || q.includes('unspsc') || q.includes('smmlv') || q.includes('contrato') || q.includes('subcontrato')) {
-    const smmlvGap = Math.max(0, minSmmlv - compSmmlv);
-    return `### 📌 1. Respuesta Directa
-Para acreditar la experiencia habilitante en **${processNum}**, debes demostrar contratos ejecutados que sumen al menos **${minSmmlv} SMMLV** clasificados en los códigos UNSPSC **${reqUnspsc}**.
-
-### ⚖️ 2. Fundamento Jurídico & Pliego
-* **Decreto 1082 de 2015 (Art. 2.2.1.1.1.5.2):** La experiencia de los proponentes se acredita exclusivamente mediante el Registro Único de Proponentes (RUP) expedido por la Cámara de Comercio.
-* **Validez de Subcontratos:** La jurisprudencia del Consejo de Estado y las circulares de CCE avalan la experiencia adquirida como subcontratista, siempre y cuando esté inscrita y certificada en el RUP con el contratista principal.
-* **Indexación en SMMLV:** Los contratos se liquidan al valor del salario mínimo mensual legal vigente al momento de la suscripción o terminación del contrato respectivo.
-
-### 📊 3. Análisis frente a tu Empresa (${compName})
-* **Experiencia Acreditada en tu RUP:** **${compSmmlv} SMMLV** acumulados.
-* **Exigencia del Pliego:** **${minSmmlv} SMMLV**.
-* **Estado de Habilitación:** ${compSmmlv >= minSmmlv ? `✅ **Cumples plenamente el requisito** con un excedente de ${(compSmmlv - minSmmlv).toFixed(1)} SMMLV.` : `⚠️ **Presentas un faltante de ${smmlvGap.toFixed(1)} SMMLV** en contratos ejecutados.`}
-* **Clasificación UNSPSC:** Tus códigos registrados son [${compUnspsc}] frente a los exigidos [${reqUnspsc}].
-
-### 💡 4. Recomendación Táctica de Postulación
-1. ${compSmmlv >= minSmmlv ? 'Asegúrate de que tu certificado RUP se encuentre en estado EN FIRME a la fecha de cierre de la licitación.' : `Presenta la oferta en Unión Temporal con un socio que aporte al menos ${smmlvGap.toFixed(1)} SMMLV en contratos del sector.`}
-2. Verifica que las certificaciones de contratos incluyan fecha de inicio, terminación, valor final liquidado y códigos UNSPSC idénticos al pliego.`;
-  }
-
-  // CASO 4: Capacidad Financiera, Liquidez y Endeudamiento
-  if (q.includes('liquidez') || q.includes('endeudamiento') || q.includes('financier') || q.includes('balance') || q.includes('indicador')) {
-    return `### 📌 1. Respuesta Directa
-Los indicadores de capacidad financiera exigidos para **${processNum}** por **${entity}** son: **Índice de Liquidez $\\ge ${minLiq.toFixed(2)}$** y **Nivel de Endeudamiento $\\le ${maxDebt.toFixed(0)}\\%$**.
-
-### ⚖️ 2. Fundamento Jurídico & Pliego
-* **Manual de Indicadores Financieros de Colombia Compra Eficiente:** La capacidad financiera es un requisito habilitante que no otorga puntaje pero califica al proponente como HABILITADO o NO HABILITADO.
-* **Estados Financieros Base:** Se toman del último año fiscal cerrado y registrado en el RUP (a 31 de diciembre del año anterior).
-* **Fórmula de Liquidez:** $\\text{Activo Corriente} / \\text{Pasivo Corriente}$.
-* **Fórmula de Endeudamiento:** $\\text{Pasivo Total} / \\text{Activo Total} \\times 100$.
-
-### 📊 3. Análisis frente a tu Empresa (${compName})
-* **Tu Índice de Liquidez:** **${compLiq}** (Requerido: $\\ge ${minLiq.toFixed(2)}$) $\\rightarrow$ ${Number(compLiq) >= minLiq ? '✅ **Cumple**' : '❌ **No Cumple**'}.
-* **Tu Nivel de Endeudamiento:** **${compDebt}%** (Tope Máximo: $\\le ${maxDebt.toFixed(0)}\\%$) $\\rightarrow$ ${Number(compDebt) <= maxDebt ? '✅ **Cumple**' : '❌ **Excede el límite**'}.
-
-### 💡 4. Recomendación Táctica de Postulación
-1. Si cumples ambos indicadores, anexa la certificación de estados financieros suscrita por el Representante Legal, Contador Público y Revisor Fiscal (con tarjeta profesional y certificado de antecedentes de la JCC).
-2. Si incumples alguno de los indicadores, asóciate en Unión Temporal con una empresa con altos activos y bajo pasivo para que el promedio ponderado cumpla la regla de CCE.`;
-  }
-
-  // CASO 5: Garantías, Póliza de Seriedad y Anticipos
-  if (q.includes('poliza') || q.includes('póliza') || q.includes('garantia') || q.includes('garantía') || q.includes('anticipo') || q.includes('pago')) {
-    const garantia10 = (budgetCop * 0.10);
-    const garantiaFormatted = garantia10 >= 1000000 ? `$${(garantia10 / 1000000).toFixed(1)}M COP` : `$${garantia10.toLocaleString()} COP`;
-    return `### 📌 1. Respuesta Directa
-Para ofertar en **${processNum}** (${budgetFormatted}), es obligatorio constituir y adjuntar una **Garantía de Seriedad de la Oferta** por el 10% del presupuesto oficial (**${garantiaFormatted}**) a favor de **${entity}**.
-
-### ⚖️ 2. Fundamento Jurídico & Pliego
-* **Decreto 1082 de 2015 (Art. 2.2.1.2.3.1.1):** La garantía de seriedad cubre la no suscripción del contrato sin justa causa, la no ampliación de vigencia de la oferta o el retiro de la misma tras la apertura.
-* **Vigencia Requerida:** Mínimo noventa (90) días calendario contados a partir de la fecha de cierre del proceso (**${closingDate}**).
-* **Régimen de Anticipos (Ley 80/93 Art. 40 y 91):** Los anticipos no podrán superar el 50% del valor total del contrato y deben manejarse a través de cuenta fiduciaria bancaria vigilada por la Superfinanciera.
-
-### 📊 3. Análisis frente a tu Empresa (${compName})
-* La póliza debe ser expedida por una Compañía de Seguros o Entidad Bancaria legalmente establecida en Colombia.
-* El tomador/afianzado debe ser **${compName} (NIT: ${c.nit || 'Registrado'})**; si es proponente plural, debe figurar a nombre de la Unión Temporal y de cada uno de sus integrantes.
-
-### 💡 4. Recomendación Táctica de Postulación
-1. Solicita la póliza a tu aseguradora al menos 48 horas antes del cierre (**${closingDate}**) adjuntando el pliego de condiciones de **${platform}**.
-2. Verifica que el valor asegurado, el beneficiario exacto (**${entity}**) y el número de proceso (**${processNum}**) no contengan errores tipográficos.`;
-  }
-
-  // CASO POR DEFECTO: Análisis General del Pliego y Normativa
-  return `### 📌 1. Respuesta Directa
-Respecto a tu consulta sobre **${processNum}** ante **${entity}**, el proceso se tramita bajo la modalidad **${t.contract_type || 'Selección de Contratistas'}** en **${platform}** con un presupuesto de **${budgetFormatted}** (${budgetSmmlv} SMMLV) y cierre el **${closingDate}**.
-
-### ⚖️ 2. Fundamento Jurídico & Pliego
-* **Estatuto General de Contratación Pública (Ley 80 de 1993 y Ley 1150 de 2007):** Regula los principios de transparencia, economía, responsabilidad y selección objetiva.
-* **Decreto 1082 de 2015:** Fija las condiciones de habilitación mediante RUP en capacidad jurídica, financiera (**Liquidez $\\ge ${minLiq.toFixed(2)}$**, **Endeudamiento $\\le ${maxDebt.toFixed(0)}\\%$**) y organizacional.
-* **Reglas de SECOP:** Toda comunicación, observación, subsanación y radicación de propuesta debe realizarse formalmente a través del portal de **${platform}**.
-
-### 📊 3. Análisis frente a tu Empresa (${compName})
-* **Perfil Financiero:** Tu liquidez es de **${compLiq}** (Requerida: ${minLiq.toFixed(2)}) y tu endeudamiento es de **${compDebt}%** (Tope: ${maxDebt.toFixed(0)}%).
-* **Experiencia RUP:** Acreditas **${compSmmlv} SMMLV** frente a los **${minSmmlv} SMMLV** exigidos en códigos **${reqUnspsc}**.
-
-### 💡 4. Recomendación Táctica de Postulación
-1. Si tienes dudas puntuales sobre especificaciones técnicas o plazos, radica una solicitud formal de aclaración antes de la fecha límite fijada en el cronograma.
-2. Si presentas brechas de habilitación en RUP o índices, estructura una Unión Temporal con un socio complementario.`;
+  throw new Error('No se pudo consultar el asistente.');
 }
 
 /**
