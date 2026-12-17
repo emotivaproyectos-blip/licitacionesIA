@@ -105,8 +105,6 @@ import { localWorkspaceCompanies, normalizeCompanyKey, refreshCompanyWorkspace, 
 import { 
   PlanId, 
   PLAN_LIMITS_MAP, 
-  getStoredPlanId, 
-  storePlanId, 
   syncPlanWithServer,
   getMonthlyEvaluationsUsage, 
   recordTenderEvaluation, 
@@ -384,7 +382,7 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
 
   // ESTADO MONETIZACIÓN SAAS Y PLANES CON RESTRICCIONES
   const [isSubModalOpen, setIsSubModalOpen] = useState(false);
-  const [currentPlanId, setCurrentPlanId] = useState<PlanId>(() => getStoredPlanId());
+  const [currentPlanId, setCurrentPlanId] = useState<PlanId>('free');
   const [evalUsage, setEvalUsage] = useState(() => getMonthlyEvaluationsUsage());
   const [isPlanGateOpen, setIsPlanGateOpen] = useState(false);
   const [gateFeatureType, setGateFeatureType] = useState<GateFeatureType>('evaluations_limit');
@@ -398,7 +396,6 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
 
   const handlePlanUpgraded = (newPlanId: PlanId) => {
     setCurrentPlanId(newPlanId);
-    storePlanId(newPlanId);
     setEvalUsage(getMonthlyEvaluationsUsage());
   };
 
@@ -535,15 +532,28 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
       };
       setCompany(applyCompany);
       setFormCompany(applyCompany);
-      if (organizationId) {
-        void syncPlanWithServer(organizationId).then(plan => {
-          if (active) setCurrentPlanId(plan);
-        });
-      }
     });
     return () => { active = false; };
   }, [account]);
 
+
+  const subscribedOrganization = userSession?.organizationId;
+  useEffect(() => {
+    if (!subscribedOrganization) return;
+    let active = true;
+    let version = 0;
+    const refresh = async () => {
+      const requested = ++version;
+      const plan = await syncPlanWithServer(subscribedOrganization);
+      if (active && requested === version) setCurrentPlanId(plan);
+    };
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refresh);
+    };
+  }, [subscribedOrganization]);
 
   const handleLogout = async () => {
     try {
@@ -1419,7 +1429,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           userEmail={userSession?.email}
           organizationId={userSession?.organizationId}
           companyName={company.name}
-          companyNit={company.nit}
           onPlanUpgraded={handlePlanUpgraded}
         />
       </div>
@@ -2149,7 +2158,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         userEmail={userSession?.email}
         organizationId={userSession?.organizationId}
         companyName={company.name}
-        companyNit={company.nit}
         onPlanUpgraded={handlePlanUpgraded}
       />
 

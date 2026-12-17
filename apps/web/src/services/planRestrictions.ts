@@ -103,56 +103,17 @@ export const PLAN_LIMITS_MAP: Record<PlanId, PlanLimits> = {
   }
 };
 
-const STORAGE_PLAN_KEY = 'licitia_current_plan';
 const STORAGE_EVALUATIONS_KEY = 'licitia_monthly_evaluations';
 
-/**
- * Obtiene el plan actual guardado o por defecto 'pyme'
- */
-export function getStoredPlanId(): PlanId {
-  try {
-    const saved = localStorage.getItem(STORAGE_PLAN_KEY) as PlanId;
-    if (saved && ['free', 'pyme', 'enterprise'].includes(saved)) {
-      return saved;
-    }
-  } catch (e) {
-    console.error('Error reading stored plan:', e);
-  }
-  return 'pyme';
-}
-
-/**
- * Guarda el plan seleccionado
- */
-export function storePlanId(planId: PlanId): void {
-  try {
-    localStorage.setItem(STORAGE_PLAN_KEY, planId);
-  } catch (e) {
-    console.error('Error saving plan:', e);
-  }
-}
-
-/**
- * Sincroniza el plan con la base de datos remota de la organización
- */
-export async function syncPlanWithServer(organizationId?: string): Promise<PlanId> {
-  if (!organizationId) {
-    return getStoredPlanId();
-  }
+export async function syncPlanWithServer(organizationId: string): Promise<PlanId> {
   try {
     const remote = await fetchOrganizationSubscription(organizationId);
-    if (remote && remote.is_active && ['free', 'pyme', 'enterprise'].includes(remote.plan_id)) {
-      const activePlan = remote.plan_id as PlanId;
-      storePlanId(activePlan);
-      return activePlan;
-    }
-  } catch (e) {
-    console.warn('No fue posible sincronizar el plan con el servidor:', e);
+    if (remote?.plan_id === 'pyme' || remote?.plan_id === 'enterprise') return remote.plan_id;
+  } catch {
+    // La suscripción se vuelve a consultar al recuperar el foco.
   }
-  return getStoredPlanId();
+  return 'free';
 }
-
-
 
 /**
  * Obtiene la clave de mes actual (ej: "2026-08")

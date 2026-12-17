@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   X, 
   Check, 
@@ -15,11 +15,12 @@ import {
 import { 
   SAAS_PLANS, 
   Plan, 
-  initiateWompiCheckout
+  fetchWompiConfiguration,
+  initiateWompiCheckout,
+  waitForWompiSubscription,
 } from '../services/payments';
 import { 
   PlanId, 
-  storePlanId, 
   getMonthlyEvaluationsUsage, 
   PLAN_LIMITS_MAP 
 } from '../services/planRestrictions';
@@ -31,7 +32,6 @@ interface SubscriptionModalProps {
   userEmail?: string;
   organizationId?: string;
   companyName?: string;
-  companyNit?: string;
   onPlanUpgraded: (newPlanId: PlanId) => void;
 }
 
@@ -39,71 +39,82 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   isOpen,
   onClose,
   currentPlanId,
-  userEmail = 'empresa@dominio.com',
+  userEmail,
   organizationId,
   companyName,
-  companyNit,
   onPlanUpgraded
 }) => {
   const [isYearly, setIsYearly] = useState(false);
   const [processingPlanId, setProcessingPlanId] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState('');
+  const [config, setConfig] = useState<Awaited<ReturnType<typeof fetchWompiConfiguration>> | null>(null);
+  const [notice, setNotice] = useState<{text: string; kind: 'info' | 'error' | 'success'}>();
+  const [receipt, setReceipt] = useState<{
+    plan: Plan;
+    result: Awaited<ReturnType<typeof initiateWompiCheckout>>;
+  }>();
 
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    void fetchWompiConfiguration()
+      .then(value => { if (active) setConfig(value); })
+      .catch(() => {
+        if (active) setNotice({ kind: 'error', text: 'No se pudo consultar el estado de Wompi.' });
+      });
+    return () => { active = false; };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   const usage = getMonthlyEvaluationsUsage();
   const freeLimit = PLAN_LIMITS_MAP.free.maxMonthlyEvaluations;
 
-  const handleSelectPlan = async (plan: Plan) => {
-    if (plan.id === currentPlanId) return;
+  const verifySubscription = async (
+    org: string, plan: Plan, result: Awaited<ReturnType<typeof initiateWompiCheckout>>,
+  ) => {
+    setNotice({ kind: 'info', text: 'Esperando la confirmación de la suscripción por Wompi.' });
+    const confirmed = await waitForWompiSubscription(org, plan.id, result);
+    if (confirmed) {
+      setReceipt(undefined);
+      setNotice({ kind: 'success', text: 'Tu suscripción a ' + plan.name + ' está activa.' });
+      onPlanUpgraded(plan.id);
+    } else {
+      setNotice({ kind: 'info', text: 'La suscripción sigue pendiente de confirmación. Puedes consultar su estado aquí.' });
+    }
+  };
 
-    if (plan.id === 'free') {
-      storePlanId('free');
-      onPlanUpgraded('free');
-      setSuccessMsg('¡Has cambiado al Plan Explorador RUP (Gratuito)!');
-      setTimeout(() => {
-        setSuccessMsg('');
-        onClose();
-      }, 1200);
+  const handleSelectPlan = async (plan: Plan) => {
+    if (plan.id === 'free' || plan.id === currentPlanId || processingPlanId || receipt) return;
+    if (!organizationId || !userEmail) {
+      setNotice({kind: 'info', text: 'Inicia sesión con una cuenta de tu empresa para pagar.'});
       return;
     }
+    if (!config?.checkout_available) return;
 
+    setNotice(undefined);
     setProcessingPlanId(plan.id);
-
     try {
-      const res = await initiateWompiCheckout(
-        plan, 
-        isYearly, 
-        userEmail, 
-        organizationId,
-        {
-          fullName: companyName || 'Empresa Contratista LicitIA',
-          nit: companyNit || '901452890'
-        }
-      );
-      setProcessingPlanId(null);
-
-      if (res.status === 'success') {
-        storePlanId(plan.id);
-        setSuccessMsg(`¡Suscripción al ${plan.name} activada exitosamente con Wompi!`);
-        onPlanUpgraded(plan.id);
-        setTimeout(() => {
-          setSuccessMsg('');
-          onClose();
-        }, 1800);
-      } else if (res.status === 'pending') {
-        setSuccessMsg('Tu pago por PSE/Transferencia está en validación por tu banco. Tu plan se activará en cuanto se confirme.');
-        setTimeout(() => {
-          setSuccessMsg('');
-          onClose();
-        }, 3200);
-      } else if (res.status === 'declined') {
-        alert(res.message || 'La transacción no fue aprobada por la entidad financiera.');
+      const result = await initiateWompiCheckout(plan, isYearly, userEmail, organizationId, companyName, config.environment);
+      if (result.status === 'declined') {
+        setNotice({kind: 'error', text: result.message || 'El pago no se completó.'});
+        return;
       }
-    } catch (err) {
+      setReceipt({plan, result});
+      await verifySubscription(organizationId, plan, result);
+    } catch (error) {
+      setNotice({kind: 'error', text: error instanceof Error ? error.message : 'No fue posible abrir Wompi.'});
+    } finally {
       setProcessingPlanId(null);
-      alert('Error en la pasarela de pagos Wompi. Inténtelo nuevamente.');
+    }
+  };
+
+  const checkPendingPayment = async () => {
+    if (!organizationId || !receipt || processingPlanId) return;
+    setProcessingPlanId(receipt.plan.id);
+    try {
+      await verifySubscription(organizationId, receipt.plan, receipt.result);
+    } finally {
+      setProcessingPlanId(null);
     }
   };
 
@@ -206,11 +217,20 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
           </p>
         </div>
 
-        {successMsg && (
-          <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl text-xs font-bold text-center flex items-center justify-center gap-2 animate-in fade-in">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            <span>{successMsg}</span>
+        {notice ? (
+          <div role="status" className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 text-xs">
+            <p>{notice.text}</p>
+            {receipt && (
+              <button type="button" onClick={checkPendingPayment} disabled={processingPlanId !== null}
+                className="mt-2 font-semibold text-blue-600 disabled:opacity-50">
+                Consultar estado del pago
+              </button>
+            )}
           </div>
+        ) : config?.checkout_available === false && (
+          <p role="status" className="rounded-xl border border-amber-200 p-3 text-xs text-amber-800 dark:text-amber-200">
+            El pago con Wompi aún no está habilitado para este entorno.
+          </p>
         )}
 
         {/* REJILLA DE PLANES SAAS */}
@@ -334,7 +354,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 {/* BOTÓN SELECCIONAR PLAN WIDGET WOMPI */}
                 <button
                   onClick={() => handleSelectPlan(plan)}
-                  disabled={isCurrent || processingPlanId === plan.id}
+                  disabled={isCurrent || plan.id === 'free' || processingPlanId !== null || Boolean(receipt) || !config?.checkout_available}
                   className={`w-full py-2.5 rounded-xl text-xs font-bold transition-all mt-6 flex items-center justify-center gap-1.5 ${
                     isCurrent
                       ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-default border border-slate-200 dark:border-slate-700'
@@ -350,7 +370,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                   ) : isCurrent ? (
                     <span>Plan Actual Activo</span>
                   ) : plan.id === 'free' ? (
-                    <span>Seleccionar Plan Gratis</span>
+                    <span>Disponible al vencer tu plan</span>
                   ) : plan.isEnterprise ? (
                     <>
                       <Sparkles className="w-3.5 h-3.5 text-purple-200" />
@@ -382,9 +402,11 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
           <div className="flex items-center gap-2">
             <Lock className="w-3.5 h-3.5 text-slate-400" />
             <span>Pagos procesados de forma 100% segura por <strong>Wompi Bancolombia</strong>.</span>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-              Modo Sandbox (Pruebas)
-            </span>
+            {config?.environment === 'sandbox' && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                Modo Sandbox (Pruebas)
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-300">
             <span>PSE</span> • <span>Nequi</span> • <span>Bancolombia</span> • <span>Visa/Mastercard</span>
