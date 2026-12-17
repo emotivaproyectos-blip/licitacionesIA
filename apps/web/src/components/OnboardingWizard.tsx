@@ -48,6 +48,8 @@ interface OnboardingWizardProps {
   onComplete: (companyData: any) => void;
   initialCompanyName?: string;
   initialNit?: string;
+  initialEmail?: string;
+  initialRoute?: 'select' | 'without_rup';
   accountId?: string;
 }
 
@@ -84,11 +86,14 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   onClose, 
   onComplete,
   initialCompanyName = 'Emotiva Tech S.A.S.',
-  initialNit = '901.452.890-1', accountId
+  initialNit = '901.452.890-1',
+  initialEmail = '',
+  initialRoute = 'select',
+  accountId
 }) => {
   const draftKey = accountId ? `licitia_onboarding_draft_v2:${accountId}` : null;
   // Ruta de incorporación: 'select' (elección inicial), 'with_rup' (flujo clásico), 'without_rup' (mínima cuantía)
-  const [route, setRoute] = useState<'select' | 'with_rup' | 'without_rup'>('select');
+  const [route, setRoute] = useState<'select' | 'with_rup' | 'without_rup'>(initialRoute);
   
   // Pasos flujo RUP: 1 = Carga y Verificación RUP, 2 = Confirmación Matriz RUP
   const [rupStep, setRupStep] = useState<1 | 2>(1);
@@ -138,7 +143,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const [fichaIdType, setFichaIdType] = useState('NIT');
   const [fichaIdNumber, setFichaIdNumber] = useState(initialNit);
   const [fichaLegalRep, setFichaLegalRep] = useState('');
-  const [fichaEmail, setFichaEmail] = useState('contacto@empresa.co');
+  const [fichaEmail, setFichaEmail] = useState(initialEmail);
   const [fichaDepartment, setFichaDepartment] = useState('Cundinamarca');
   const [fichaCity, setFichaCity] = useState('Bogotá D.C.');
   const [fichaActivity, setFichaActivity] = useState('Prestación de servicios profesionales, consultoría y suministro de bienes.');
