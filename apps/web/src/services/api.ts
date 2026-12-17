@@ -499,7 +499,19 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
   return parsed;
 }
 
-function parseRawSodaSecop2(rawData: any[]): TenderDTO[] {
+export async function fetchSecopTenderById(id: string, signal: AbortSignal): Promise<TenderDTO | null> {
+  if (!/^CO1\.REQ\.\d{1,20}$/.test(id)) return null;
+  const params = new URLSearchParams({ id_del_proceso: id, $limit: '1' });
+  const result = await fetch(SODA_SECOP2_URL + '?' + params.toString(), {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+  });
+  if (!result.ok) throw new Error('No se pudo consultar el expediente en Datos Abiertos.');
+  const rows = await result.json();
+  if (!Array.isArray(rows) || rows[0]?.id_del_proceso !== id) return null;
+  return parseRawSodaSecop2(rows, true)[0] ?? null;
+}
+
+function parseRawSodaSecop2(rawData: any[], allowClosed = false): TenderDTO[] {
   const now = new Date();
   const parsed: TenderDTO[] = [];
   const seenIds = new Set<string>();
@@ -510,7 +522,7 @@ function parseRawSodaSecop2(rawData: any[]): TenderDTO[] {
     if (!rawClose) continue;
 
     const closeD = new Date(rawClose);
-    if (isNaN(closeD.getTime()) || closeD <= now) continue;
+    if (isNaN(closeD.getTime()) || (!allowClosed && closeD <= now)) continue;
 
     const pubDate = item.fecha_de_publicacion_del || item.fecha_de_ultima_publicaci;
     if (!pubDate) continue;
@@ -532,7 +544,7 @@ function parseRawSodaSecop2(rawData: any[]): TenderDTO[] {
     } catch {
       valCop = 0;
     }
-    if (valCop <= 0) valCop = 180000000;
+    if (valCop <= 0) valCop = allowClosed ? 0 : 180000000;
 
     const valSmmlv = Number((valCop / SMMLV_2026).toFixed(1));
 
@@ -548,7 +560,7 @@ function parseRawSodaSecop2(rawData: any[]): TenderDTO[] {
     const maxDebt = 0.50;
     const minSmmlv = Number(Math.max(100, valSmmlv * 0.8).toFixed(1));
 
-    const rawStatus = item.fase || item.estado_del_procedimiento || 'Presentación de ofertas';
+    const rawStatus = (allowClosed && item.estado_del_procedimiento) || item.fase || item.estado_del_procedimiento || 'Presentación de ofertas';
     const modContratacion = item.modalidad_de_contratacion || item.tipo_de_contrato || 'Contratación pública';
     const isMc = /m[íi]nima/i.test(modContratacion);
     const isTimeUnspecified = String(rawClose || '').includes('00:00:00');
@@ -571,7 +583,7 @@ function parseRawSodaSecop2(rawData: any[]): TenderDTO[] {
       publication_date: pubDate,
       closing_date: rawClose,
       status: rawStatus,
-      is_active: true,
+      is_active: closeD > now,
       unspsc_codes: [unspsc],
       process_url: processUrl,
       source_platform: 'SECOP_II',

@@ -129,7 +129,8 @@ import {
   queryTenderAssistant, 
   formatFriendlyDate, 
   resolveSecopUrl,
-  clearClientTendersCache
+  clearClientTendersCache,
+  fetchSecopTenderById
 } from './services/api';
 import { 
   formatProcurementTitle, 
@@ -297,6 +298,25 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   onAuthenticated: (user: SupabaseUser, isNewUser?: boolean) => void;
 }) {
   const accountId = account?.id;
+  const [linkedProcessId] = useState(() => {
+    const id = new URLSearchParams(window.location.search).get('proceso');
+    return id && /^CO1\.REQ\.\d{1,20}$/.test(id) ? id : null;
+  });
+  const [linkedTender, setLinkedTender] = useState<TenderDTO | null>(null);
+  const [linkedTenderMessage, setLinkedTenderMessage] = useState('');
+  useEffect(() => {
+    if (!accountId || !linkedProcessId) return;
+    const controller = new AbortController();
+    setLinkedTenderMessage('Consultando el expediente en SECOP II…');
+    void fetchSecopTenderById(linkedProcessId, controller.signal).then(tender => {
+      if (controller.signal.aborted) return;
+      setLinkedTender(tender);
+      setLinkedTenderMessage(tender ? '' : 'No se encontró el expediente en SECOP II.');
+    }).catch(() => {
+      if (!controller.signal.aborted) setLinkedTenderMessage('No se pudo consultar el expediente. Recarga la página para reintentar.');
+    });
+    return () => controller.abort();
+  }, [accountId, linkedProcessId]);
   const [currentView, setCurrentView] = useState<'landing' | 'dashboard' | 'terms' | 'privacy'>(account ? 'dashboard' : 'landing');
   const [previousView, setPreviousView] = useState<'landing' | 'dashboard'>(account ? 'dashboard' : 'landing');
   const [isDarkMode, setIsDarkMode] = useState<boolean>(false);
@@ -372,7 +392,7 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   const [formCompany, setFormCompany] = useState<CompanyProfile>(company);
 
   // ESTADO AUTHENTICACIÓN Y ONBOARDING RUP
-  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(Boolean(linkedProcessId && !accountId));
   const [authInitialTab, setAuthInitialTab] = useState<'login' | 'signup' | 'magic'>('login');
   const verifiedEmail = account?.email_confirmed_at ? account.email : undefined;
   const [onboardingRoute, setOnboardingRoute] = useState<'select' | 'without_rup' | null>(null);
@@ -1037,6 +1057,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     // Mantener la selección actual o asignar una ya evaluada / permitida por el plan
     if (evaluated.length > 0) {
       setSelectedTender(prev => {
+        if (prev && prev.secop_id === linkedProcessId) return prev;
         if (prev) {
           const match = evaluated.find(e => e.id === prev.id);
           if (match) return match;
@@ -1059,17 +1080,17 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         return null;
       });
     } else {
-      setSelectedTender(null);
+      setSelectedTender(prev => prev && prev.secop_id === linkedProcessId ? prev : null);
     }
 
-  }, [company, rawTenders, savedTendersList, evaluateUnspscCompatibility, currentPlanId]);
+  }, [company, rawTenders, savedTendersList, evaluateUnspscCompatibility, currentPlanId, linkedProcessId]);
 
   const handleSelectTender = (tender: TenderDTO | EvaluatedTender) => {
     const tenderId = tender.id || tender.secop_id || tender.process_number;
     const check = canEvaluateTender(currentPlanId, tenderId);
     if (!check.allowed) {
       triggerPlanGate('evaluations_limit');
-      return;
+      return false;
     }
     recordTenderEvaluation(tenderId, currentPlanId);
     setEvalUsage(getMonthlyEvaluationsUsage());
@@ -1083,6 +1104,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
 
     recordTenderView(tender, accountId);
     setRecentViews(getRecentViewedTenders(accountId));
+    return true;
   };
 
   // Licitaciones personalizadas recomendadas para el usuario (Feed superior)
@@ -1583,6 +1605,21 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
 
         {/* WORKSPACE PRINCIPAL (DEBAJO DEL HERO EDGE-TO-EDGE) */}
         <main className="flex-1 p-6 lg:p-8 max-w-[1600px] w-full mx-auto space-y-6">
+
+          {linkedTender ? (
+            <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">{linkedTender.process_number}</h2>
+                <p className="text-sm text-slate-600 dark:text-slate-300">{linkedTender.entity_name} · {linkedTender.is_active ? linkedTender.status : 'Proceso cerrado'}</p>
+              </div>
+              <button type="button" className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800"
+                onClick={() => {
+                  if (handleSelectTender(linkedTender)) setIsDetailDrawerOpen(true);
+                }}>
+                Abrir expediente
+              </button>
+            </section>
+          ) : linkedTenderMessage && <p role="status" className="text-sm text-slate-600 dark:text-slate-300">{linkedTenderMessage}</p>}
 
           {/* BARRA DE RESULTADOS Y SELECTOR DE VISTA */}
           <ResultsControlBar

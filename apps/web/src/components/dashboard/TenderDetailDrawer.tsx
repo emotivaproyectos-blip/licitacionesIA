@@ -370,10 +370,16 @@ export function TenderDetailDrawer({
                 </span>
               )}
 
-              <span className="px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 text-xs font-bold border border-emerald-200 flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                <span>CONVOCATORIA ACTIVA</span>
-              </span>
+              {tender.is_active === false ? (
+                <span className="rounded-md border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                  PROCESO CERRADO
+                </span>
+              ) : (
+                <span className="px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 text-xs font-bold border border-emerald-200 flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                  <span>CONVOCATORIA ACTIVA</span>
+                </span>
+              )}
 
               {selectedSubmission && (
                 <span className="px-2.5 py-0.5 rounded-md bg-[#0B5FFF] text-white text-xs font-bold shadow-xs flex items-center gap-1">
@@ -514,7 +520,7 @@ export function TenderDetailDrawer({
                   </button>
                 </div>
               </div>
-            ) : (
+            ) : tender.is_active !== false && (
               <div className="flex flex-col sm:flex-row items-center gap-2.5">
                 <button
                   type="button"
