@@ -9,14 +9,17 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import HTTPException, Request, Response
 
-from evaluation_fixture import app, subscriptions as account_subscriptions
+from evaluation_fixture import ACCOUNTS, SERVICE_KEY, app, subscriptions as account_subscriptions, users as account_users
 
 
 NOW = "2026-12-16T12:00:00Z"
 ORG = "12345678-abcd-4011-8000-000000000001"
 OTHER = "22345678-abcd-4011-8000-000000000001"
 ALERT_TOKEN = "local-alert-test-token-000000000001"
-WOMPI_SECRET = "local-events-secret"
+WOMPI_PUBLIC = "pub_test_fixturePublic1234567890"
+WOMPI_PRIVATE = "prv_test_fixturePrivate1234567890"
+WOMPI_INTEGRITY = "test_integrity_fixtureIntegrity1234567890"
+WOMPI_SECRET = "test_events_fixtureEvents1234567890"
 REFERENCE = "LICITIA-PYME-12345678abcd-1797422400000"
 QUOTE = "El proponente deberá adjuntar el certificado de existencia y representación legal."
 DISCUSSION = "2.1. " + QUOTE
@@ -29,7 +32,8 @@ subscriptions = {}
 payments = {}
 mail = []
 model_calls = []
-app.router.routes[:] = [route for route in app.router.routes if getattr(route, "endpoint", None) is not account_subscriptions]
+app.router.routes[:] = [route for route in app.router.routes
+                       if getattr(route, "endpoint", None) not in (account_subscriptions, account_users)]
 
 
 @app.get("/resource/p6dx-8zbt.json")
@@ -105,14 +109,28 @@ async def diagnose(request: Request):
 @app.get("/v1/transactions/{transaction_id}")
 def transaction(transaction_id: str, request: Request):
     assert transaction_id == PAYMENT["id"]
-    assert request.headers["authorization"] == "Bearer fixture-private"
+    assert request.headers["authorization"] == f"Bearer {WOMPI_PRIVATE}"
     return {"data":PAYMENT}
 
 
 @app.get("/rest/v1/organizations")
 def organizations(request: Request):
-    lower, upper = request.query_params.getlist("id")
+    filters = request.query_params.getlist("id")
+    if len(filters) == 1:
+        return [{"id":org} for org in (ORG, OTHER) if filters[0] == f"eq.{org}"]
+    lower, upper = filters
     return [{"id":org} for org in (ORG, OTHER) if lower[4:] <= org <= upper[4:]]
+
+
+@app.get("/rest/v1/users")
+def payment_owners(request: Request):
+    if "organization_id" not in request.query_params:
+        return account_users(request)
+    assert request.headers["apikey"] == SERVICE_KEY
+    assert request.query_params.get("role") in (None, "in.(owner,admin)")
+    if request.query_params["auth_user_id"] == f"eq.{ACCOUNTS['free']}" and request.query_params["organization_id"] == f"eq.{ORG}":
+        return [{"organization_id": ORG}]
+    return []
 
 
 @app.api_route("/rest/v1/payment_transactions", methods=["GET","POST"])

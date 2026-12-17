@@ -16,7 +16,8 @@ import httpx
 
 from compare import HERE, HOST, SOURCE, free_port, origin, server, service
 from evaluation_fixture import ANON_KEY, GEMINI_KEY, GEMINI_MODEL, SERVICE_KEY
-from remaining_fixture import ALERT_TOKEN, DISCUSSION, NOW, ORG, OTHER, PAYMENT, REFERENCE, WOMPI_SECRET
+from remaining_fixture import (ALERT_TOKEN, DISCUSSION, NOW, ORG, OTHER, PAYMENT, REFERENCE,
+                               WOMPI_INTEGRITY, WOMPI_PRIVATE, WOMPI_PUBLIC, WOMPI_SECRET)
 
 
 PROFILE = "/api/v1/proponent-profile"
@@ -127,44 +128,48 @@ def support(client, bases):
 
 
 def payments(client, bases, fixtures):
-    same([client.get(base + WOMPI + "/wompi/config") for base in bases])
-    same([client.post(base + WOMPI + "/wompi/integrity-signature", json={"reference":REFERENCE,"amount_in_cents":29000000}) for base in bases])
-    for invalid in ({}, {"reference":17,"amount_in_cents":100.5,"billing_cycle":True}):
-        same([client.post(base + WOMPI + "/wompi/integrity-signature", json=invalid) for base in bases], 422)
-    same([client.get(base + WOMPI + f"/subscription/{ORG}") for base in bases], omit=("current_period_start","current_period_end"))
-    simulation = [client.post(base + WOMPI + "/wompi/test-simulate-approval", params={"reference":"LICITIA-PYME-GUEST-1"}) for base in bases]
-    for response in simulation:
-        assert response.status_code == 200 and response.json()["result"]["transaction_status"] == "APPROVED", response.text
-    prefix = OTHER.replace("-", "")[:12]
-    simulation = client.post(bases[1] + WOMPI + "/wompi/test-simulate-approval", params={"reference":f"LICITIA-PYME-{prefix}-1"})
-    assert simulation.status_code == 200, simulation.text
-    simulated_plan = client.get(bases[1] + WOMPI + f"/subscription/{OTHER}")
-    assert simulated_plan.json()["plan_id"] == "pyme", simulated_plan.text
-    assert OTHER not in client.get(fixtures[1] + "/remaining-state").json()["subscriptions"]
-    event = {"event":"transaction.updated","data":{"transaction":PAYMENT},"timestamp":1797422400,"signature":{
-        "properties":["transaction.id","transaction.status","transaction.amount_in_cents"],
-    }}
-    invalid = client.post(bases[1] + WOMPI + "/wompi/webhook", json=event)
-    assert invalid.status_code == 403
-    assert not client.get(fixtures[1] + "/remaining-state").json()["payments"]
+    base, fixture = bases[1], fixtures[1]
+    config = client.get(base + WOMPI + "/wompi/config").json()
+    assert config["checkout_available"] and config["environment"] == "sandbox"
+    assert config["public_key"] == WOMPI_PUBLIC
+    signature_url = base + WOMPI + "/wompi/integrity-signature"
+    signature_body = {"reference":REFERENCE, "amount_in_cents":29000000, "plan_id":"pyme",
+                      "organization_id":ORG, "billing_cycle":"monthly", "currency":"COP"}
+    assert client.post(signature_url, json=signature_body).status_code == 401
+    assert client.post(signature_url, headers=AUTH, json={}).status_code == 422
+    assert client.post(signature_url, headers=AUTH, json={**signature_body,"amount_in_cents":1000}).status_code == 400
+    assert client.post(signature_url, headers={"Authorization":"Bearer paid"}, json=signature_body).status_code == 403
+    signature = client.post(signature_url,headers=AUTH,json=signature_body)
+    assert signature.status_code==200, signature.text
+    assert signature.json()["signature"] == sha256(f"{REFERENCE}29000000COP{WOMPI_INTEGRITY}".encode()).hexdigest()
+
+    endpoint = base + WOMPI + "/subscription/" + ORG
+    assert client.get(endpoint).json()["plan_id"] == "free"
+    simulated = client.post(base + WOMPI + "/wompi/test-simulate-approval", params={"reference":REFERENCE})
+    assert simulated.status_code == 410 and client.get(endpoint).json()["plan_id"] == "free"
+    event = {"event":"transaction.updated","environment":"test","data":{"transaction":PAYMENT},
+             "timestamp":1797422400,"signature":{"properties":["transaction.id","transaction.status","transaction.amount_in_cents"]}}
+    webhook = base + WOMPI + "/wompi/webhook"
+    assert client.post(webhook, json=event).status_code == 403
+    assert not client.get(fixture + "/remaining-state").json()["payments"]
+
     event["signature"]["checksum"] = sha256(f"{PAYMENT['id']}APPROVED290000001797422400{WOMPI_SECRET}".encode()).hexdigest()
-    signed = [client.post(base + WOMPI + "/wompi/webhook", json=event) for base in bases]
-    comparable = []
-    for result in signed:
-        assert result.status_code == 200, result.text
-        body = result.json()
-        assert body["received"] and body["result"]["transaction_status"] == "APPROVED"
-        body["result"].pop("active_until")
-        comparable.append(body)
-    assert comparable[0] == comparable[1]
-    again = client.post(bases[1] + WOMPI + "/wompi/webhook", json=event)
-    assert again.json() == signed[1].json()
-    state = client.get(fixtures[1] + "/remaining-state").json()
+    assert client.post(webhook, json={**event,"environment":"prod"}).status_code == 403
+    approved = client.post(webhook, json=event)
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["result"]["transaction_status"] == "APPROVED"
+    assert client.post(webhook, json=event).json() == approved.json()
+    state = client.get(fixture + "/remaining-state").json()
     assert len(state["payments"]) == 1 and state["payments"][0]["organization_id"] == ORG
     assert state["subscriptions"][ORG]["plan_id"] == "pyme"
-    renewed = client.get(bases[1] + WOMPI + f"/subscription/{ORG}")
-    assert renewed.status_code == 200 and renewed.json()["payment_method"] == "PSE", renewed.text
-    print("All five payment routes checked, including signed webhook, organization resolution and idempotent retry", flush=True)
+    assert state["subscriptions"][ORG]["wompi_transaction_id"] == PAYMENT["id"]
+    public = client.get(endpoint).json()
+    assert public["plan_id"] == "pyme" and "wompi_transaction_id" not in public
+    own_receipt = client.get(endpoint, headers=AUTH).json()
+    assert own_receipt["wompi_transaction_id"] == PAYMENT["id"] and own_receipt["wompi_reference"] == REFERENCE
+    assert client.get(endpoint, headers={"Authorization":"Bearer paid"}).status_code == 403
+    assert client.get(base + WOMPI + "/subscription/" + OTHER).json()["plan_id"] == "free"
+    print("Wompi: authorized signature, disabled simulation, signed Sandbox webhook, persistence and idempotent replay", flush=True)
 
 
 def alerts(client, bases, fixtures):
@@ -221,8 +226,8 @@ def main():
                    "LICITIA_GEMINI_ORIGIN":source,"GEMINI_API_KEY2":GEMINI_KEY,"GEMINI_MODEL":GEMINI_MODEL,
                    "LICITIA_ALERTS_PROVIDER_ORIGIN":source,"LICITIA_ALERTS_TEST_NOW":NOW,
                    "LICITIA_ALERTS_TOKEN":ALERT_TOKEN,"RESEND_API_KEY":"local-resend","ALERTS_FROM_EMAIL":"LicitIA <alertas@example.test>",
-                   "ALERTS_EMAIL_PROVIDER":"resend","WOMPI_ENVIRONMENT":"sandbox","WOMPI_PUBLIC_KEY":"fixture-public",
-                   "WOMPI_PRIVATE_KEY":"fixture-private","WOMPI_INTEGRITY_SECRET":"fixture-integrity","WOMPI_EVENTS_SECRET":WOMPI_SECRET,"LICITIA_WOMPI_ORIGIN":source,
+                   "ALERTS_EMAIL_PROVIDER":"resend","WOMPI_ENVIRONMENT":"sandbox","WOMPI_PUBLIC_KEY":WOMPI_PUBLIC,
+                   "WOMPI_PRIVATE_KEY":WOMPI_PRIVATE,"WOMPI_INTEGRITY_SECRET":WOMPI_INTEGRITY,"WOMPI_EVENTS_SECRET":WOMPI_SECRET,"LICITIA_WOMPI_ORIGIN":source,
                    "PYTHONPATH":str(HERE.parents[1] / "api")}
             with patch.dict(os.environ, env):
                 stack.enter_context(service(name, binary, port, source_port, False, probe="/"))
