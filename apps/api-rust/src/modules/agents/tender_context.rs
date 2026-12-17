@@ -1,6 +1,12 @@
+use std::sync::LazyLock;
+
+use jiff::{Timestamp, civil::{Date, DateTime}, tz::TimeZone};
+use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::core::{analysis::grouped_integer, request_body::json_truthy};
+
+use crate::modules::secop::invitations::normalize;
 
 pub(super) const INSTRUCTION: &str = concat!(
     "Eres un Abogado Senior y Consultor Experto en Contratación Pública en Colombia, ",
@@ -19,8 +25,89 @@ pub(super) const INSTRUCTION: &str = concat!(
     "(Compara la situación específica de la empresa con los requisitos del proceso actual)\n\n",
     "### 💡 4. Recomendación Táctica de Postulación\n",
     "(Proporciona pasos accionables, consejos para observaciones al pliego, subsanación, o conformación de consorcios/uniones temporales)\n\n",
-    "Mantén un tono profesional, riguroso, asertivo y pedagógico."
+    "Mantén un tono profesional, riguroso, asertivo y pedagógico. ",
+    "Responde primero a lo que el usuario preguntó. Los indicadores de la ficha son orientativos. ",
+    "Sin texto del pliego, no atribuyas al proceso requisitos habilitantes, porcentajes ni códigos como exigencias verificadas."
 );
+
+static CLOSING_QUESTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+    r"(?:^cierre$|\b(?:fecha(?: y hora)?|hora|plazo) (?:limite|de (?:cierre|recepcion|presentacion)|para (?:ofertar|presentar|radicar))\b",
+    r"|\b(?:cuando (?:se )?(?:cierra|vence|termina)|hasta cuando)\b)",
+)).unwrap());
+static BUDGET_QUESTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    concat!(
+        r"(?:^presupuesto$|\b(?:presupuesto (?:oficial|estimado|registrado|del proceso|ves|tiene)",
+        r"|(?:el|que|dime el|su) presupuesto|valor (?:oficial|estimado|del (?:proceso|contrato))|cuanto vale)\b)",
+    ),
+).unwrap());
+static LEGAL_QUESTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"\b(?:prorrog\w*|ampli\w*|modific\w*|adend\w*|super\w*|exced\w*|garanti\w*|poliz\w*|porcentaj\w*|calcul\w*)\b",
+).unwrap());
+
+pub(super) fn answer_from_tender(query: &str, tender: Option<&Map<String, Value>>) -> Option<String> {
+    let (mut closing, mut budget) = (false, false);
+    for part in query.split(['?', '!', '.', '\n']) {
+        let part = normalize(part);
+        if !LEGAL_QUESTION.is_match(&part) {
+            let asks_closing = CLOSING_QUESTION.is_match(&part);
+            closing |= asks_closing;
+            budget |= BUDGET_QUESTION.is_match(&part) || asks_closing && part.contains(" y presupuesto");
+        }
+    }
+    if !closing && !budget {
+        return None;
+    }
+
+    let field = |key| tender.and_then(|data| data.get(key));
+    let flag = |key| field(key).and_then(Value::as_bool).unwrap_or(false);
+    let mut answer = String::from("**Datos de la ficha de la licitación**");
+    if closing {
+        let date = field("closing_date").and_then(Value::as_str)
+            .and_then(|raw| closing_display(raw, flag("is_time_unspecified")));
+        answer.push_str(&format!("\n- Fecha de cierre: {}", date.as_deref().unwrap_or("No consta en la ficha.")));
+    }
+    if budget {
+        let amount = field("budget_cop").and_then(Value::as_f64).and_then(budget_display);
+        answer.push_str(&format!("\n- Presupuesto: {}", amount.as_deref().unwrap_or("No consta en la ficha.")));
+    }
+
+    let query = normalize(query);
+    if query.contains("pliego") && (query.contains("requisito") || query.contains("experiencia")) {
+        answer.push_str("\n\nPara confirmar los requisitos habilitantes, revisa el pliego vigente y sus adendas en SECOP.");
+    } else if flag("requires_secop_verification") {
+        answer.push_str("\n\nLa ficha requiere verificación en SECOP. Confirma estos datos en el proceso oficial.");
+    }
+    Some(answer)
+}
+
+fn closing_display(raw: &str, time_unspecified: bool) -> Option<String> {
+    let raw = raw.trim();
+    if raw.len() == 10 {
+        return Some(raw.parse::<Date>().ok()?.strftime("%d/%m/%Y").to_string());
+    }
+    let date_time = if let Ok(timestamp) = raw.parse::<Timestamp>() {
+        timestamp.to_zoned_datetime(TimeZone::get("America/Bogota").ok()?).datetime()
+    } else {
+        raw.parse::<DateTime>().ok()?
+    };
+    let date = date_time.strftime("%d/%m/%Y");
+    if time_unspecified {
+        Some(format!("{date} (hora por confirmar en SECOP)"))
+    } else {
+        Some(format!("{date} a las {} (hora de Colombia)", date_time.strftime("%H:%M")))
+    }
+}
+
+fn budget_display(amount: f64) -> Option<String> {
+    if !amount.is_finite() || amount <= 0.0 {
+        return None;
+    }
+    let precise = format!("{amount:.2}");
+    let (whole, cents) = precise.split_once('.')?;
+    let pesos = grouped_integer(whole.parse().ok()?).replace(',', ".");
+    let total = if cents == "00" { pesos } else { format!("{pesos},{cents}") };
+    Some(format!("{}{} COP", '$', total))
+}
 
 pub(super) struct TenderContext {
     process: String,

@@ -52,7 +52,13 @@ def compare_contract(client, bases, fixture_origin):
     pyme = compare_status(client, urls, 200, "pyme", 12, json=QUERY)
     assert pyme.json() == ok
     calls = client.get(fixture_origin + "/calls/gemini").json()
-    assert len(calls) == 4 and calls[0] == calls[1] and calls[2] == calls[3]
+    assert len(calls) == 4
+    for original, migrated in zip(calls[::2], calls[1::2], strict=True):
+        assert original["generationConfig"] == migrated["generationConfig"]
+        expected = original["contents"][0]["parts"][0]["text"]
+        actual = migrated["contents"][0]["parts"][0]["text"]
+        assert (expected.partition("DATOS DEL PROCESO")[2]
+                == actual.partition("DATOS DEL PROCESO")[2])
     text = calls[0]["contents"][0]["parts"][0]["text"]
     assert all(part in text for part in ("- Proceso: CO1.REQ.987654", "$987,654,322 COP (800.5 SMMLV)",
                                          "- Liquidez Actual: 2.00", "- Endeudamiento Actual: 30.2%",
@@ -100,7 +106,35 @@ def compare_contract(client, bases, fixture_origin):
                              json={**CONTEXT, "query": "simular error de cuota"})
     assert compressed.headers["access-control-allow-origin"] == web
     assert compressed.headers["content-encoding"] == "gzip" and compressed.json()["success"]
-    print("25 chat cases match FastAPI, including the full Gemini prompt and fallback; Rust CORS and gzip verified", flush=True)
+    print("Original chat contract, authorization, quotas and fallback verified against FastAPI", flush=True)
+
+
+def check_tender_facts(client, rust_url, fixture_origin):
+    calls_before = len(client.get(fixture_origin + "/calls/gemini").json())
+    data = {**CONTEXT, "tender_data": {
+        **CONTEXT["tender_data"], "closing_date": "2026-12-24T01:00:00Z",
+        "budget_cop": 1185158659.47, "requires_secop_verification": True,
+    }}
+    for index, question in enumerate((
+        "¿Qué fecha de cierre y presupuesto ves? ¿La experiencia se confirma en el pliego?",
+        "Responde solo: fecha de cierre y presupuesto oficial. No analices experiencia ni RUP.",
+    ), 1):
+        resp = client.post(rust_url + CHAT_PATH, headers=headers("pyme", f"198.18.3.{index}"),
+                           json={**data, "query": question})
+        assert resp.status_code == 200 and resp.headers["x-ratelimit-limit"] == "15"
+        result = resp.json()
+        assert result["model_used"] == "licitia-tender-data" and result["error_detail"] is None
+        assert "23/12/2026 a las 20:00" in result["answer"]
+        assert "$1.185.158.659,47 COP" in result["answer"] and "592.5 SMMLV" not in result["answer"]
+    absent = client.post(rust_url + CHAT_PATH, headers=headers("pyme", "198.18.3.3"),
+                         json={"query": "¿Cuál es el presupuesto oficial y la fecha de cierre?",
+                               "tender_data": {"budget_cop": 0, "closing_date": "sin fecha"}})
+    assert absent.status_code == 200 and absent.json()["answer"].count("No consta en la ficha.") == 2
+    assert len(client.get(fixture_origin + "/calls/gemini").json()) == calls_before
+    legal = client.post(rust_url + CHAT_PATH, headers=headers("pyme", "198.18.3.4"),
+                        json={**data, "query": "¿Pueden ampliar la fecha de cierre por adenda?"})
+    assert legal.status_code == 200 and legal.json()["provider"] == "google"
+    print("Rust returns the exact tender facts without Gemini and keeps legal questions on the analysis path", flush=True)
 
 
 def check_quotas(client, bases, *, shared):
@@ -152,6 +186,7 @@ def main():
                 stack.enter_context(service(name, binary, port, source_port, False, probe="/"))
                 bases.append(origin(port))
             compare_contract(client, bases, fixture_origin)
+            check_tender_facts(client, bases[-1], fixture_origin)
             check_quotas(client, [bases[-1]], shared=False)
 
         if args.redis_url:

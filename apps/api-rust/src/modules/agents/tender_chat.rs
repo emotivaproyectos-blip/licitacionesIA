@@ -15,7 +15,7 @@ use crate::core::{
     rate_limiter::{Principal, RateLimiter},
     request_body::{body_object, detail, read_body},
 };
-use super::tender_context::{INSTRUCTION, TenderContext};
+use super::tender_context::{INSTRUCTION, TenderContext, answer_from_tender};
 
 const BODY_LIMIT: usize = 64 * 1024;
 const QUERY_LIMIT: usize = 4_000;
@@ -50,13 +50,27 @@ impl TenderChat {
         let reservation = self.services.quota.enforce(Principal::Account(account)).await?;
 
         let tender = body.get("tender_data").and_then(Value::as_object);
-        let company = body.get("company_profile").and_then(Value::as_object);
+        let result = if let Some(answer) = answer_from_tender(query, tender) {
+            TenderQueryResponse {
+                answer, model_used: "licitia-tender-data", provider: "licitia", success: true, error_detail: None,
+            }
+        } else {
+            self.analyze_tender(query, tender, body.get("company_profile").and_then(Value::as_object)).await?
+        };
+        let mut response = Json(result).into_response();
+        self.services.quota.write_headers(response.headers_mut(), &reservation);
+        Ok(response)
+    }
+
+    async fn analyze_tender(
+        &self, query: &str, tender: Option<&Map<String, Value>>, company: Option<&Map<String, Value>>,
+    ) -> Result<TenderQueryResponse<'_>, Response> {
         let context = TenderContext::new(tender, company).ok_or_else(|| {
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
         })?;
         let prompt = context.prompt(query);
         let gemini = &self.services.gemini;
-        let result = match gemini.generate(INSTRUCTION, &prompt).await {
+        Ok(match gemini.generate(INSTRUCTION, &prompt).await {
             Ok(answer) => TenderQueryResponse {
                 answer, model_used: gemini.model(), provider: "google", success: true, error_detail: None,
             },
@@ -64,10 +78,7 @@ impl TenderChat {
                 answer: context.fallback(query), model_used: "expert-legal-fallback-rules",
                 provider: "licitia-legal-engine", success: true, error_detail: Some(error.to_string()),
             },
-        };
-        let mut response = Json(result).into_response();
-        self.services.quota.write_headers(response.headers_mut(), &reservation);
-        Ok(response)
+        })
     }
 }
 
