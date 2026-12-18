@@ -32,7 +32,8 @@ export interface VerifiedEvidence {
 }
 
 export function mentionsProcessReference(pages: PdfTextPage[], processNumber: string): boolean {
-  const reference = normalizeProcurementText(processNumber);
+  const stageSuffix = /\s+\((?:fase de selecci[oó]n\s*\()?presentaci[oó]n de ofertas?\)?\)\s*$/i;
+  const reference = normalizeProcurementText(processNumber.replace(stageSuffix, ''));
   if (!reference) return false;
   return pages.some(({ text }) => ` ${normalizeProcurementText(text)} `.includes(` ${reference} `));
 }
@@ -64,12 +65,20 @@ export async function fetchOfficialTenderPdf(
   signal: AbortSignal,
 ): Promise<{ file: File; version: string | null }> {
   const { apiAuthorization } = await import('./supabase');
-  const response = await fetch(API_BASE_URL + '/api/v1/secop/tender-diagnosis/source', {
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(65_000)]);
+  const options: RequestInit = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...await apiAuthorization() },
     body: JSON.stringify(tender),
-    signal: AbortSignal.any([signal, AbortSignal.timeout(65_000)]),
-  });
+    signal: requestSignal,
+  };
+  const url = API_BASE_URL + '/api/v1/secop/tender-diagnosis/source';
+  let response = await fetch(url, options);
+  if (response.status === 502 || response.status === 503) {
+    await new Promise<void>(resolve => setTimeout(resolve, 1000));
+    requestSignal.throwIfAborted();
+    response = await fetch(url, options);
+  }
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) throw new Error('Inicia sesión nuevamente para consultar el pliego.');
     if (response.status === 429) throw new Error('Se alcanzó el límite de consultas de pliegos. Intenta nuevamente en un minuto.');
@@ -87,7 +96,9 @@ export async function fetchOfficialTenderPdf(
   };
 }
 
-export async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortSignal): Promise<DiagnosisBatchResult> {
+class DiagnosisUnavailable extends Error {}
+
+async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortSignal): Promise<DiagnosisBatchResult> {
   const { apiAuthorization } = await import('./supabase');
   const response = await fetch(`${API_BASE_URL}/api/v1/secop/tender-diagnosis`, {
     method: 'POST',
@@ -98,11 +109,40 @@ export async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortS
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) throw new Error('Inicia sesión nuevamente para analizar el pliego.');
     if (response.status === 429) throw new Error('Se alcanzó el límite de análisis. Intenta nuevamente en un minuto.');
-    throw new Error('El servicio de análisis no pudo leer estas páginas.');
+    const message = 'El servicio de análisis no pudo leer estas páginas.';
+    if (response.status === 503) throw new DiagnosisUnavailable(message);
+    throw new Error(message);
   }
   const result: DiagnosisBatchResult = await response.json();
   if (!Array.isArray(result.requirements) || typeof result.incomplete !== 'boolean') throw new Error('Respuesta de análisis inválida.');
   return result;
+}
+
+type DiagnosisAttempt = { pages: number[] } & ({ result: DiagnosisBatchResult } | { error: unknown });
+
+export async function analyzeDiagnosisBatch(pages: PdfTextPage[], signal: AbortSignal): Promise<DiagnosisAttempt[]> {
+  async function attempt(chunk: PdfTextPage[]): Promise<DiagnosisAttempt> {
+    signal.throwIfAborted();
+    const numbers = chunk.map(page => page.page);
+    try {
+      return { pages: numbers, result: await analyzeDiagnosisPages(chunk, signal) };
+    } catch (error) {
+      signal.throwIfAborted();
+      return { pages: numbers, error };
+    }
+  }
+
+  const first = await attempt(pages);
+  const shouldSplit = 'error' in first
+    ? first.error instanceof DiagnosisUnavailable
+    : first.result.incomplete && first.result.requirements.length === 0;
+  if (!shouldSplit || pages.length < 2) return [first];
+
+  const middle = Math.ceil(pages.length / 2);
+  return [
+    await attempt(pages.slice(0, middle)),
+    await attempt(pages.slice(middle)),
+  ];
 }
 
 const metricLabels = {

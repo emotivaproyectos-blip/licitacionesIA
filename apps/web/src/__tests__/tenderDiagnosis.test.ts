@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { groupDiagnosisPages, verifyCompanySupport, type CitedRequirement } from '../services/tenderDiagnosis.ts';
+import { test } from 'node:test';
+import { analyzeDiagnosisBatch, fetchOfficialTenderPdf, groupDiagnosisPages, mentionsProcessReference, verifyCompanySupport, type CitedRequirement } from '../services/tenderDiagnosis.ts';
+import { supabase } from '../services/supabase.ts';
 import type { VaultDocument } from '../services/companyVaultService.ts';
 
 const requirement: CitedRequirement = {
@@ -28,3 +30,85 @@ assert.equal(verifyCompanySupport({ ...requirement, quote: 'Adjuntar copia del R
 const grouped = groupDiagnosisPages([{ page: 1, text: 'Uno' }, { page: 2, text: '' }, { page: 3, text: 'x'.repeat(32_001) }, { page: 4, text: 'Cuatro' }]);
 assert.deepEqual(grouped.skipped, [2, 3]);
 assert.deepEqual(grouped.batches.map(batch => batch.map(page => page.page)), [[1, 4]]);
+
+test('a 503 splits the failed batch once and preserves a successful half', async (context) => {
+  const sent: number[][] = [];
+  const statuses = [503, 200, 503];
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  context.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    const pages = JSON.parse(String(options.body)).pages as Array<{ page: number }>;
+    sent.push(pages.map(({ page }) => page));
+    const status = statuses[sent.length - 1];
+    return status === 200
+      ? Response.json({ requirements: [requirement], incomplete: false })
+      : new Response(null, { status });
+  });
+
+  const pages = [5, 6, 7, 8].map(page => ({ page, text: 'Texto del pliego' }));
+  const attempts = await analyzeDiagnosisBatch(pages, new AbortController().signal);
+  assert.deepEqual(sent, [[5, 6, 7, 8], [5, 6], [7, 8]]);
+  assert.deepEqual(attempts[0], { pages: [5, 6], result: { requirements: [requirement], incomplete: false } });
+  assert.deepEqual(attempts[1].pages, [7, 8]);
+  assert.ok('error' in attempts[1]);
+});
+
+test('a diagnosis rate limit does not cause extra requests', async (context) => {
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  const fetch = context.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 429 }));
+  const pages = [1, 2].map(page => ({ page, text: 'Texto del pliego' }));
+  const [attempt] = await analyzeDiagnosisBatch(pages, new AbortController().signal);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(attempt.pages, [1, 2]);
+  assert.ok('error' in attempt);
+});
+
+test('an unavailable SECOP download is retried once', async (context) => {
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  let requests = 0;
+  context.mock.method(globalThis, 'fetch', async () => {
+    requests += 1;
+    if (requests === 1) return new Response(null, { status: 502 });
+    return new Response('%PDF-test', { headers: {
+      'content-type': 'application/pdf',
+      'content-disposition': "attachment; filename*=UTF-8''Pliego%20oficial.pdf",
+    } });
+  });
+
+  const result = await fetchOfficialTenderPdf({ source_platform: 'SECOP_II', secop_id: 'CO1.REQ.1' }, new AbortController().signal);
+  assert.equal(requests, 2);
+  assert.equal(result.file.name, 'Pliego oficial.pdf');
+});
+
+const processPages = [{ page: 1, text: 'Pliego definitivo para el proceso SI-18-2026' }];
+assert.equal(mentionsProcessReference(processPages, 'SI-18-2026 (Presentación de oferta)'), true);
+assert.equal(mentionsProcessReference(processPages, 'SI-18-2026 (Fase de Selección (Presentación de ofertas))'), true);
+assert.equal(mentionsProcessReference(processPages, 'SI-18-2026B (Presentación de oferta)'), false);
+
+test('an incomplete empty diagnosis is split but a complete empty result is kept', async (context) => {
+  const sent: number[][] = [];
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  context.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    const pages = JSON.parse(String(options.body)).pages as Array<{ page: number }>;
+    sent.push(pages.map(({ page }) => page));
+    return Response.json({ requirements: [], incomplete: sent.length === 1 });
+  });
+
+  const pages = [1, 2].map(page => ({ page, text: 'Texto del pliego' }));
+  const attempts = await analyzeDiagnosisBatch(pages, new AbortController().signal);
+  assert.deepEqual(sent, [[1, 2], [1], [2]]);
+  assert.deepEqual(attempts.map(attempt => attempt.pages), [[1], [2]]);
+  const complete = await analyzeDiagnosisBatch(pages, new AbortController().signal);
+  assert.deepEqual(complete.map(attempt => attempt.pages), [[1, 2]]);
+});

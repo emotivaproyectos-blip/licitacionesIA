@@ -3,7 +3,7 @@ import { FileSearch, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
 import { getVaultDocumentKind, isUsableVaultDocument, loadCompanyVault, type VaultDocument } from '../services/companyVaultService';
 import { normalizeProcurementText } from '../services/procurementModalities';
 import {
-  analyzeDiagnosisPages, fetchOfficialTenderPdf, groupDiagnosisPages, mentionsProcessReference, relatedVaultSupports, verifyCompanySupport,
+  analyzeDiagnosisBatch, fetchOfficialTenderPdf, groupDiagnosisPages, mentionsProcessReference, relatedVaultSupports, verifyCompanySupport,
   type CitedRequirement, type CompanyEvidence,
 } from '../services/tenderDiagnosis';
 import { readVaultFile } from '../services/vaultFiles';
@@ -169,14 +169,18 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
             signal.throwIfAborted();
             const range = batch.map(page => page.page).join(', ');
             setProgress(`${source.name} · Analizando páginas ${range} de ${pages.length}…`);
-            try {
-              const result = await analyzeDiagnosisPages(batch, signal);
-              rows.push(...result.requirements.map(requirement => ({ ...requirement, source })));
-              if (result.incomplete) scanNotes.push(`${source.name} · Revisión parcial en las páginas ${range}.`);
-            } catch (failure) {
-              signal.throwIfAborted();
-              interrupted = true;
-              scanNotes.push(`${source.name} · Páginas ${range}. ${failure instanceof Error ? failure.message : 'Análisis pendiente.'}`);
+            const attempts = await analyzeDiagnosisBatch(batch, signal);
+            for (const attempt of attempts) {
+              const analyzedRange = attempt.pages.join(', ');
+              if ('error' in attempt) {
+                interrupted = true;
+                const message = attempt.error instanceof Error ? attempt.error.message : 'Análisis pendiente.';
+                scanNotes.push(`${source.name} · Páginas ${analyzedRange}. ${message}`);
+                continue;
+              }
+
+              rows.push(...attempt.result.requirements.map(requirement => ({ ...requirement, source })));
+              if (attempt.result.incomplete) scanNotes.push(`${source.name} · Revisión parcial en las páginas ${analyzedRange}.`);
             }
           }
         } catch (failure) {
