@@ -1,4 +1,4 @@
-"""Check all 11 newly migrated routes against FastAPI and loopback providers."""
+"""Verify profile, diagnosis, support, payments, and alerts using loopback providers."""
 
 import argparse
 from contextlib import ExitStack
@@ -43,7 +43,7 @@ def same(responses, status=200, *, omit=()):
     for body in data:
         for key in omit:
             body.pop(key)
-    assert data[0] == data[1], data
+    assert all(body == data[0] for body in data), data
     return data[0]
 
 
@@ -62,11 +62,12 @@ def frontend_preflights(client, base):
 def documents(client, bases):
     templates = [client.get(base + PROFILE + "/template", params={"name":"Proponente Ñ & Compañía", "nit":"900.123.450-1",
                   "email":"proponente@example.test", "department":"Antioquia", "city":"Medellín"}) for base in bases]
-    assert read_docx(templates[0]) == read_docx(templates[1])
-    assert templates[0].headers["content-disposition"] == templates[1].headers["content-disposition"]
+    assert all(read_docx(response) == read_docx(templates[0]) for response in templates)
+    assert b"900.123.450-1" in read_docx(templates[0])
+    assert all(".docx" in response.headers["content-disposition"] for response in templates)
     natural = [client.get(base + PROFILE + "/template", params={"proponent_type":"persona_natural"}) for base in bases]
-    assert read_docx(natural[0]) == read_docx(natural[1])
-    assert b"[SOPORTE_CEDULA]" in read_docx(natural[1])
+    assert read_docx(natural[0]) == read_docx(natural[-1])
+    assert b"[SOPORTE_CEDULA]" in read_docx(natural[-1])
 
     same([client.post(base + PROFILE + "/upload-extract") for base in bases], 401)
     files = {"file":("ficha.docx", templates[0].content)}
@@ -78,7 +79,7 @@ def documents(client, bases):
         result["provenance"].pop("extracted_at")
         assert result["success"] and result["provenance"]["filename"] == "ficha.docx"
         data.append(result)
-    assert data[0] == data[1], data
+    assert all(body == data[0] for body in data), data
     import fitz
     with fitz.open() as pdf:
         pdf.new_page().insert_text((50,50), "[NOMBRE_PROPONENTE] Persona del Piloto\n[NUMERO_IDENTIFICACION] 901234567\n[CORREO_CONTACTO] prueba@example.test")
@@ -90,7 +91,8 @@ def documents(client, bases):
         body = result.json()
         body["provenance"].pop("extracted_at")
         values.append(body)
-    assert values[0] == values[1], values
+    assert all(value == values[0] for value in values), values
+    assert values[0]["data"]["contact_email"] == "prueba@example.test", values[0]
     same([client.post(base + PROFILE + "/upload-extract", headers=AUTH, files={"file":("corrupto.docx", b"no zip")}) for base in bases], 422)
 
     payload = {"profile_data": {**data[0]["data"], "legal_representative":"Ana Pérez"}, "confirmed_by_user":True}
@@ -100,7 +102,7 @@ def documents(client, bases):
     same([client.post(base + PROFILE + "/confirm", json=payload) for base in bases], 422)
     payload["confirmed_by_user"] = None
     same([client.post(base + PROFILE + "/confirm", json=payload) for base in bases], 422)
-    print("Profile template, DOCX/PDF extraction and confirmation match FastAPI", flush=True)
+    print("Profile template, DOCX/PDF extraction and confirmation verified", flush=True)
 
 
 def diagnosis(client, bases, fixtures):
@@ -110,25 +112,25 @@ def diagnosis(client, bases, fixtures):
     assert len(rows["requirements"]) == 2 and rows["requirements"][0]["numeral"] == "2.1" and rows["incomplete"]
     assert rows["requirements"][1]["page"] is None
     upstream = [client.get(fixture + "/remaining-state").json()["model_calls"] for fixture in fixtures]
-    assert len(upstream[0]) == len(upstream[1]) == 2 and upstream[0] == upstream[1]
+    assert all(len(calls) == 2 and calls == upstream[0] for calls in upstream), upstream
     order = {"pages":[{"page":2,"text":"texto"},{"page":1,"text":"otro"}]}
     same([client.post(base + DIAGNOSIS, json=order, headers=AUTH) for base in bases], 422)
     for invalid in ({"pages":[]}, {"pages":None}, {"pages":[{}, {"page":301,"text":""}, None, {"page":3.5,"text":17}]}):
         same([client.post(base + DIAGNOSIS, json=invalid, headers=AUTH) for base in bases], 422)
     string_page = {"pages":[{"page":"7","text":DISCUSSION}]}
     assert same([client.post(base + DIAGNOSIS, json=string_page, headers=AUTH) for base in bases]) == rows
-    print("Diagnosis matches FastAPI, including verified citations and provider retry", flush=True)
+    print("Diagnosis verified, including verified citations and provider retry", flush=True)
 
 
 def support(client, bases):
     payload = {"company_name":"Empresa de prueba", "sender_email":"test@example.test", "subject":"Consulta", "message":"Caso local"}
     same([client.post(base + SUPPORT, json=payload) for base in bases], omit=("timestamp",))
     same([client.post(base + SUPPORT, json={}) for base in bases], 422)
-    print("Support ticket contract matches FastAPI", flush=True)
+    print("Support ticket contract verified", flush=True)
 
 
 def payments(client, bases, fixtures):
-    base, fixture = bases[1], fixtures[1]
+    base, fixture = bases[-1], fixtures[-1]
     config = client.get(base + WOMPI + "/wompi/config").json()
     assert config["checkout_available"] and config["environment"] == "sandbox"
     assert config["public_key"] == WOMPI_PUBLIC
@@ -178,15 +180,15 @@ def alerts(client, bases, fixtures):
     assert same([client.post(base + ALERTS, headers=ALERT_AUTH) for base in bases]) == expected
     assert same([client.post(base + ALERTS, headers=ALERT_AUTH) for base in bases]) == {**expected,"sent":0,"skipped":1}
     mail = [client.get(fixture + "/remaining-state").json()["mail"] for fixture in fixtures]
-    assert mail[0] == mail[1] and len(mail[0]) == 1
+    assert all(len(events) == 1 and events == mail[0] for events in mail), mail
     assert "Empresa &lt;&amp;&gt;" in mail[0][0]["email"]["html"]
-    print("Alert scheduling, SECOP filtering, email rendering and resend idempotency match FastAPI", flush=True)
+    print("Alert scheduling, SECOP filtering, email rendering and resend idempotency verified", flush=True)
 
 
-def gmail(client, binary, env):
+def gmail(client, binary, env, implementations):
     with ExitStack() as stack:
         bases, fixtures = [], []
-        for name in ("FastAPI", "Laravel Rust"):
+        for name in implementations:
             port, source_port = free_port(), free_port()
             source = origin(source_port)
             command = [sys.executable,"-m","uvicorn","remaining_fixture:app","--host",HOST,"--port",str(source_port),"--log-level","warning"]
@@ -206,18 +208,21 @@ def gmail(client, binary, env):
             assert len(events) == 1 and events[0]["provider"] == "gmail"
             message = Parser(policy=policy.default).parsestr(events[0]["mime"])
             messages.append(([str(message[header]) for header in ("From","To","Subject","Message-ID")], message.get_content().strip()))
-        assert messages[0] == messages[1], messages
-    print("Gmail OAuth, MIME and duplicate-send protection match FastAPI", flush=True)
+        assert all(message == messages[0] for message in messages), messages
+        assert all(messages[0][0]), messages
+    print("Gmail OAuth, MIME and duplicate-send protection verified", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--compare-legacy", action="store_true", help="Include the historical FastAPI checkout")
     args = parser.parse_args()
+    implementations = ("FastAPI", "Laravel Rust") if args.compare_legacy else ("Laravel Rust",)
     binary = args.binary.resolve(strict=True)
     with ExitStack() as stack, httpx.Client(trust_env=False, timeout=30) as client:
         bases, fixtures = [], []
-        for name in ("FastAPI", "Laravel Rust"):
+        for name in implementations:
             port, source_port = free_port(), free_port()
             source = origin(source_port)
             command = [sys.executable,"-m","uvicorn","remaining_fixture:app","--host",HOST,"--port",str(source_port),"--log-level","warning"]
@@ -227,19 +232,18 @@ def main():
                    "LICITIA_ALERTS_PROVIDER_ORIGIN":source,"LICITIA_ALERTS_TEST_NOW":NOW,
                    "LICITIA_ALERTS_TOKEN":ALERT_TOKEN,"RESEND_API_KEY":"local-resend","ALERTS_FROM_EMAIL":"LicitIA <alertas@example.test>",
                    "ALERTS_EMAIL_PROVIDER":"resend","WOMPI_ENVIRONMENT":"sandbox","WOMPI_PUBLIC_KEY":WOMPI_PUBLIC,
-                   "WOMPI_PRIVATE_KEY":WOMPI_PRIVATE,"WOMPI_INTEGRITY_SECRET":WOMPI_INTEGRITY,"WOMPI_EVENTS_SECRET":WOMPI_SECRET,"LICITIA_WOMPI_ORIGIN":source,
-                   "PYTHONPATH":str(HERE.parents[1] / "api")}
+                   "WOMPI_PRIVATE_KEY":WOMPI_PRIVATE,"WOMPI_INTEGRITY_SECRET":WOMPI_INTEGRITY,"WOMPI_EVENTS_SECRET":WOMPI_SECRET,"LICITIA_WOMPI_ORIGIN":source}
             with patch.dict(os.environ, env):
                 stack.enter_context(service(name, binary, port, source_port, False, probe="/"))
             bases.append(origin(port))
             fixtures.append(source)
-        frontend_preflights(client, bases[1])
+        frontend_preflights(client, bases[-1])
         documents(client, bases)
         diagnosis(client, bases, fixtures)
         support(client, bases)
         alerts(client, bases, fixtures)
         payments(client, bases, fixtures)
-        gmail(client, binary, env)
+        gmail(client, binary, env, implementations)
 
 
 if __name__ == "__main__":

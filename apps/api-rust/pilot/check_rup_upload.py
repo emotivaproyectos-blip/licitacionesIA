@@ -211,8 +211,7 @@ def main():
     fixture_origin = origin(source_port)
     fixture = [sys.executable, "-m", "uvicorn", "rup_fixture:app", "--host", HOST, "--port", str(source_port), "--log-level", "warning"]
     env = {"SUPABASE_URL": fixture_origin, "SUPABASE_ANON_KEY": ANON_KEY, "SUPABASE_SERVICE_ROLE_KEY": SERVICE_KEY,
-           "LICITIA_GEMINI_ORIGIN": fixture_origin, "GEMINI_API_KEY2": GEMINI_KEY, "GEMINI_MODEL": GEMINI_MODEL, "GEMINI_RUP_MODEL": "",
-           "PYTHONPATH": str(HERE.parents[1] / "api")}
+           "LICITIA_GEMINI_ORIGIN": fixture_origin, "GEMINI_API_KEY2": GEMINI_KEY, "GEMINI_MODEL": GEMINI_MODEL, "GEMINI_RUP_MODEL": ""}
     names = ("FastAPI", "Laravel Rust")
     with patch.dict(os.environ, env), server(fixture, source_port, SOURCE, working_dir=HERE), httpx.Client(trust_env=False, timeout=25) as client:
         with ExitStack() as stack:

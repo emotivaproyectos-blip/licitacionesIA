@@ -17,69 +17,30 @@ La propuesta de producto se resume en: **la empresa no debería tener que leer u
 
 ## Estado actual
 
-Es un **MVP/prototipo de interfaz y arquitectura**. La estructura para la solución final existe, pero varias integraciones y flujos aún son datos de demostración o simulaciones.
+La aplicación publicada usa Laravel Rust. El listado consulta SECOP I y II con caché en memoria y Redis. El diagnóstico toma el PDF oficial de SECOP II y usa Gemini para extraer requisitos con citas. Un ejecutable Rust procesa el PDF y el DOCX de las fichas de proponentes.
 
-| Área | Estado actual |
-| --- | --- |
-| Interfaz web | Dashboard visual completo, con datos locales simulados. |
-| API | FastAPI funcional con endpoints de salud, listado y evaluación. El listado y el perfil evaluado están simulados. |
-| Motor de compatibilidad | Implementado como reglas determinísticas para liquidez, endeudamiento, UNSPSC y experiencia en SMMLV. |
-| SECOP/Datos Abiertos | Cliente SODA implementado y con datos de respaldo, pero no está conectado al endpoint de listado principal. |
-| IA/LLM | Gemini está conectado por API REST desde el backend para generar el resumen narrativo de una evaluación. OpenAI, Anthropic y DeepSeek siguen simulados. |
-| Procesamiento de PDF/RAG | Esqueleto presente: PyMuPDF extrae texto; OCR, tablas, embeddings y búsqueda aún son simulados/parciales. |
-| Agentes | Orquestador con 10 nodos implementados como secuencia simulada. El texto menciona 11 agentes, pero no hay un undécimo nodo operativo claramente definido. |
-| Persistencia | Esquema PostgreSQL + pgvector amplio; la API aún no usa base de datos. |
-| Postulación | La UI simula la generación de documentos; no existe integración real con SECOP ni generación de archivos. |
-
-## Arquitectura y tecnologías
-
-```text
-apps/web                 React 18 + TypeScript + Vite + Tailwind
-        |
-        | HTTP (cliente ya creado, pero la pantalla actual usa mocks)
-        v
-apps/api                 FastAPI + Pydantic
-        |
-        +-- Matching: reglas de compatibilidad
-        +-- SECOP: cliente SODA para Datos Abiertos
-        +-- Documentos: PDF/OCR y RAG (base inicial)
-        +-- Agentes: flujo inspirado en LangGraph
-        +-- IA: factoría de proveedores LLM
-        |
-        v
-PostgreSQL + pgvector    Definido en Docker y schema.sql
-Redis                    Definido como caché/cola, aún sin uso desde la API
-```
-
-El entorno de desarrollo de infraestructura está en `docker/docker-compose.yml` y crea PostgreSQL (puerto 5432), Redis (6379) y API (8000). El frontend se ejecuta separadamente desde `apps/web`.
-
-## Estructura clave
+## Arquitectura y archivos principales
 
 | Ruta | Responsabilidad |
 | --- | --- |
-| `apps/web/src/App.tsx` | Dashboard principal de una sola pantalla. Actualmente contiene las licitaciones, chat y acción de postularse como estado local simulado. |
-| `apps/web/src/services/api.ts` | Cliente HTTP preparado para consumir FastAPI. No está conectado a `App.tsx` actualmente. |
-| `apps/api/app/main.py` | Aplicación FastAPI y endpoints públicos. |
-| `apps/api/app/modules/matching/engine.py` | Cálculo del puntaje de compatibilidad y veredicto. |
-| `apps/api/app/modules/secop/soda_client.py` | Consulta de procesos SECOP II por API SODA de Datos Abiertos, con respaldo local. |
-| `apps/api/app/modules/documents/pipeline.py` | Extracción inicial de texto PDF y tablas. |
-| `apps/api/app/modules/documents/embeddings.py` | Partición de texto y resultados RAG simulados. |
-| `apps/api/app/modules/agents/workflows.py` | Flujo de agentes para ingesta, requisitos, matching, explicación, checklist y seguimiento. |
-| `apps/api/app/core/ai_provider.py` | Abstracción de proveedores y modelos de IA; Gemini realiza llamadas REST reales usando `GEMINI_API_KEY` solo en el servidor. |
-| `apps/api/app/db/schema.sql` | Modelo de datos SQL, RLS e índice pgvector. |
+| `apps/web/` | Frontend React, TypeScript, Vite y Tailwind. |
+| `apps/api-rust/` | Laravel Rust con SECOP, documentos, alertas y pagos. |
+| `apps/extension/` | Extensión Chromium para SECOP II. |
+| `supabase/sql/` | Esquema, acceso, alertas y suscripciones. |
+| `docker/docker-compose.yml` | API en el puerto 8000, PostgreSQL y Redis para desarrollo. |
 
 ## API disponible
 
 | Método y ruta | Uso | Estado |
 | --- | --- | --- |
 | `GET /` | Salud y metadatos del servicio. | Funcional. |
-| `GET /api/v1/tenders` | Lista licitaciones; acepta `status`, `min_budget` y `department`. | Devuelve dos registros de demostración; los filtros aún no se aplican. |
+| `GET /api/v1/tenders` | Lista licitaciones; acepta `status`, `min_budget` y `department`. | Consulta SECOP e incluye un catálogo de respaldo. |
 | `POST /api/v1/tenders/evaluate` | Evalúa compatibilidad. Recibe `organization_id`, `tender_id`, `model_provider` y opcionalmente `model_name`. | Ejecuta el motor con perfil y requisitos de demostración. |
 | `GET /api/v1/payments/wompi/config` | Configuración pública de Wompi (llave pública, entorno sandbox/producción). | Funcional. |
 | `POST /api/v1/payments/wompi/integrity-signature` | Genera la firma SHA-256 de integridad para el Widget oficial de Wompi. | Funcional. |
 | `POST /api/v1/payments/wompi/webhook` | Webhook oficial de Wompi; valida checksum de eventos y activa suscripciones en la BD. | Funcional. |
 | `GET /api/v1/payments/subscription/{org_id}` | Consulta la suscripción activa de una organización en PostgreSQL / Supabase. | Funcional. |
-| `POST /api/v1/payments/wompi/test-simulate-approval` | Utilidad de pruebas locales en Sandbox para simular la confirmación de pago de Wompi. | Funcional. |
+| `POST /api/v1/payments/wompi/test-simulate-approval` | Ruta de simulación retirada. Devuelve HTTP 410. | Deshabilitada. |
 
 
 ## Lógica de compatibilidad actual

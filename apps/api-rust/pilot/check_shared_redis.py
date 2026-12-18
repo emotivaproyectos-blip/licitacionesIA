@@ -1,16 +1,14 @@
-"""Verify the tenders middleware with two Rust replicas and one FastAPI process."""
+"""Verify the tenders middleware with two Rust replicas."""
 
 import argparse
 import asyncio
 from contextlib import ExitStack
 import gzip
-import json
 import secrets
 import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from redis import Redis
@@ -92,7 +90,7 @@ async def check_quota(tender_urls, database):
 
     assert database.zcard(key) == 120 and database.zscore(key, "expired-fixture") is None
     assert 0 < database.ttl(key) <= 65
-    print("Redis shared quota: 120 allowed and 6 rejected across two Rust replicas and FastAPI", flush=True)
+    print("Redis shared quota: 120 allowed and 6 rejected across two Rust replicas", flush=True)
     return ip
 
 
@@ -104,7 +102,7 @@ def check_live_quota(client, urls, ip, database):
         assert int(response.headers["x-ratelimit-remaining"]) == 119 - index
         assert all("entity_nit" in row and "compatibility_score" not in row for row in response.json())
     assert database.zcard(f"ratelimit:secop_live:ip:{ip}") == len(urls)
-    print("SECOP live has its own Redis quota shared across both replicas and FastAPI", flush=True)
+    print("SECOP live has its own Redis quota shared across both Rust replicas", flush=True)
 
 
 def check_local_fallback(client, binary, source_port):
@@ -119,40 +117,6 @@ def check_local_fallback(client, binary, source_port):
     print("Local quota works during a Redis outage and ignores untrusted forwarded IPs", flush=True)
 
 
-def check_legacy_snapshot(client, binary, source_port, redis_url, database):
-    current_db = database.connection_pool.connection_kwargs["db"]
-    alternate_db = 1 if current_db == 0 else 0
-    url = urlsplit(redis_url)
-    parameters = urlencode([(key, value) for key, value in parse_qsl(url.query) if key != "db"])
-    legacy_url = urlunsplit(url._replace(path=f"/{alternate_db}", query=parameters))
-    snapshot_key = "secop:latest_snapshot"
-    legacy_value = database.get(snapshot_key)
-    assert legacy_value, "FastAPI did not save its SECOP snapshot"
-    expected = json.loads(legacy_value)[:2]
-    with Redis.from_url(legacy_url, socket_timeout=5) as alternate:
-        assert alternate.set(snapshot_key, legacy_value, ex=60, nx=True), "Use an empty Redis test instance"
-        try:
-            port = free_port()
-            with service("Laravel Rust", binary, port, source_port, False, redis_url=legacy_url):
-                response = client.get(origin(port) + PATH + "?limit=2")
-                response.raise_for_status()
-                rows = response.json()
-                assert [row["id"] for row in rows] == [row["secop_id"] for row in expected]
-                assert len(rows) == 2 and all(row["requires_secop_verification"] for row in rows)
-
-                live = client.get(origin(port) + LIVE_PATH + "?limit=2")
-                live.raise_for_status()
-                for row, original in zip(live.json(), expected, strict=True):
-                    assert row == {
-                        **original,
-                        "requires_secop_verification": True,
-                        "verification_notes": "Servido en Modo Alta Disponibilidad (Snapshot Resguardado)",
-                    }
-        finally:
-            alternate.delete(snapshot_key)
-    print("Legacy Redis snapshot: Rust restored two marked records written by FastAPI", flush=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -161,7 +125,6 @@ def main():
     binary = args.binary.resolve(strict=True)
     source_port = free_port()
     rust_ports = [free_port(), free_port()]
-    fastapi_port = free_port()
     source = [sys.executable, str(HERE / "serve.py"), "source", "--port", str(source_port)]
 
     with Redis.from_url(args.redis_url, socket_timeout=5) as database, httpx.Client(trust_env=False, timeout=8) as client:
@@ -174,10 +137,8 @@ def main():
                                                redis_url=args.redis_url))
                 replicas.enter_context(service("Laravel Rust", binary, rust_ports[1], source_port, True,
                                                redis_url=args.redis_url, redis_dotenv=dotenv_dir))
-                replicas.enter_context(service("FastAPI", binary, fastapi_port, source_port, True,
-                                               redis_url=args.redis_url))
-                urls = [origin(port) + PATH for port in (*rust_ports, fastapi_port)]
-                live_urls = [origin(port) + LIVE_PATH for port in (*rust_ports, fastapi_port)]
+                urls = [origin(port) + PATH for port in rust_ports]
+                live_urls = [origin(port) + LIVE_PATH for port in rust_ports]
                 check_cors_and_gzip(client, urls[0])
                 check_cors_and_gzip(client, live_urls[0])
                 ip = asyncio.run(check_quota(urls, database))
@@ -201,7 +162,6 @@ def main():
             assert all(row["requires_secop_verification"] for row in snapshot)
             assert 0 < database.ttl("secop:rust_snapshot") <= 86_400
             print("Redis shared response and snapshot: replica B served A's cached rows and its marked snapshot", flush=True)
-            check_legacy_snapshot(client, binary, source_port, args.redis_url, database)
 
             new_port = free_port()
             with service("Laravel Rust", binary, new_port, source_port, True):

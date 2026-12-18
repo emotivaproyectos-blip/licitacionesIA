@@ -1,4 +1,4 @@
-"""Verify and benchmark FastAPI and Laravel Rust over local HTTP."""
+"""Verify and benchmark Laravel Rust over local HTTP."""
 
 import argparse
 import base64
@@ -135,17 +135,25 @@ def validate(implementations, binary, source_port):
             if statuses != expected:
                 raise AssertionError(f"{name}: unexpected statuses {statuses}")
             snapshots.append([response.json() for response in responses])
-    for path, left, right in zip(paths, *snapshots, strict=True):
-        if left != right:
-            if isinstance(left, list) and isinstance(right, list):
-                if len(left) != len(right):
-                    raise AssertionError(f"{path}: FastAPI returned {len(left)} rows, Rust returned {len(right)}")
-                for index, (fastapi, rust) in enumerate(zip(left, right, strict=True)):
-                    if fastapi != rust:
-                        changed = {key: (fastapi.get(key), rust.get(key)) for key in fastapi.keys() | rust.keys()
-                                   if fastapi.get(key) != rust.get(key) or (key in fastapi) != (key in rust)}
-                        raise AssertionError(f"{path}, row {index}, FastAPI and Rust values: {changed!r}")
-            raise AssertionError(f"Response mismatch for {path}\nFastAPI: {left!r}\nLaravel Rust: {right!r}")
+    for path, body in zip(paths, snapshots[-1], strict=True):
+        if path in INVALID_CASES:
+            assert isinstance(body.get("detail"), list) and body["detail"], (path, body)
+        else:
+            assert isinstance(body, list), (path, body)
+            assert all({"id", "secop_id", "source_platform", "closing_date"} <= row.keys() for row in body), path
+
+    if len(snapshots) == 2:
+        for path, left, right in zip(paths, *snapshots, strict=True):
+            if left != right:
+                if isinstance(left, list) and isinstance(right, list):
+                    if len(left) != len(right):
+                        raise AssertionError(f"{path}: FastAPI returned {len(left)} rows, Rust returned {len(right)}")
+                    for index, (fastapi, rust) in enumerate(zip(left, right, strict=True)):
+                        if fastapi != rust:
+                            changed = {key: (fastapi.get(key), rust.get(key)) for key in fastapi.keys() | rust.keys()
+                                       if fastapi.get(key) != rust.get(key) or (key in fastapi) != (key in rust)}
+                            raise AssertionError(f"{path}, row {index}, FastAPI and Rust values: {changed!r}")
+                raise AssertionError(f"Response mismatch for {path}\nFastAPI: {left!r}\nLaravel Rust: {right!r}")
     return [{"path": path, "items": len(body) if isinstance(body, list) else None}
             for path, body in zip(paths, snapshots[0], strict=True)]
 
@@ -180,21 +188,24 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--compare-legacy", action="store_true", help="Include FastAPI from LICITIA_LEGACY_API_ROOT")
     args = parser.parse_args()
     if args.seconds < 1 or args.rounds < 1:
         parser.error("seconds and rounds must be positive")
     binary = args.binary.resolve(strict=True)
-    names = ["FastAPI", "Laravel Rust"]
+    names = ["FastAPI", "Laravel Rust"] if args.compare_legacy else ["Laravel Rust"]
     source_port = free_port()
     source = [sys.executable, str(HERE / "serve.py"), "source", "--port", str(source_port)]
     report = {
         "platform": platform.platform(), "logical_cores": psutil.cpu_count(),
-        "python": platform.python_version(), "fastapi": version("fastapi"), "uvicorn": version("uvicorn"),
+        "python": platform.python_version(), "uvicorn": version("uvicorn"),
         "seconds_per_round": args.seconds, "measurements": [],
     }
+    if args.compare_legacy:
+        report["fastapi"] = version("fastapi")
     with server(source, source_port, SOURCE) as source_process:
         report["verified_cases"] = validate(names, binary, source_port)
-        print(f"{len(report['verified_cases'])} responses matched", flush=True)
+        print(f"{len(report['verified_cases'])} HTTP contracts verified", flush=True)
         if not args.verify_only:
             for cached in (True, False):
                 with ExitStack() as stack:

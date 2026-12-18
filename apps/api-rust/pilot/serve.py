@@ -10,12 +10,6 @@ import sys
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "api"))
-
-from app.core.cache import cache_manager
-from app.modules.secop.soda_client import SECOPDatosAbiertosClient
-
-
 PATH = "/api/v1/tenders"
 EVALUATE_PATH = f"{PATH}/evaluate"
 CHAT_PATH = "/api/v1/chat/tender-query"
@@ -224,7 +218,13 @@ def source_app():
 
 
 def baseline_app(source_port, no_cache, shared_redis):
+    legacy_app = os.environ.get("LICITIA_LEGACY_API_ROOT")
+    if not legacy_app or not (Path(legacy_app) / "app" / "main.py").is_file():
+        raise SystemExit("Set LICITIA_LEGACY_API_ROOT to apps/api in the historical checkout (792d7f6).")
+    sys.path.insert(0, str(Path(legacy_app).resolve()))
     from app.main import app
+    from app.core.cache import cache_manager
+    from app.modules.secop.soda_client import SECOPDatosAbiertosClient
 
     SECOPDatosAbiertosClient.BASE_URL_SECOP_I = f"http://{HOST}:{source_port}/resource/{SECOP_I}"
     SECOPDatosAbiertosClient.BASE_URL_SECOP_II = f"http://{HOST}:{source_port}/resource/{SECOP_II}"

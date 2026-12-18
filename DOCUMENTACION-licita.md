@@ -7,7 +7,7 @@
 La aplicación está compuesta por:
 
 - Una aplicación web para consultar oportunidades, administrar el perfil empresarial y usar las herramientas de análisis.
-- Una API en FastAPI que integra datos de SECOP, aplica reglas de compatibilidad, procesa documentos y expone servicios auxiliares.
+- Una API en Laravel Rust que integra datos de SECOP, aplica reglas de compatibilidad, procesa documentos y expone servicios auxiliares.
 - Una extensión para navegadores Chromium que actúa como puente con SECOP II durante el flujo de radicación asistida.
 - Servicios de infraestructura para PostgreSQL con pgvector y Redis.
 
@@ -62,7 +62,7 @@ Aplicación web (React + TypeScript + Vite + Tailwind)
   |                         \
   | HTTP                     \ eventos del navegador
   v                           v
-API FastAPI                 Extensión Chromium (Manifest V3)
+API Laravel Rust            Extensión Chromium (Manifest V3)
   |
   +-- SECOP I / SECOP II a través de Datos Abiertos (SODA)
   +-- Motor de compatibilidad y reglas de negocio
@@ -80,30 +80,29 @@ La web también dispone de mecanismos de respaldo en el navegador para consultar
 
 ```text
 apps/
-  api/                         API FastAPI, módulos de negocio y esquema SQL
+  api-rust/                    API Laravel Rust y módulos de negocio
   extension/                   Extensión Chromium para SECOP II
   web/                         Aplicación React/Vite
+supabase/
+  sql/                         Esquema y scripts de Supabase
+  tests/                       Pruebas SQL de acceso
 docker/
   docker-compose.yml           PostgreSQL, Redis y API para desarrollo
 PROJECT_CONTEXT.md             Contexto resumido y prioridades técnicas
 DOCUMENTACION.md               Este documento
 ```
 
-### Backend: `apps/api/app`
+### Backend en `apps/api-rust`
 
 | Ruta | Responsabilidad |
 | --- | --- |
-| `main.py` | Configuración FastAPI, middleware y endpoints públicos. |
-| `core/ai_provider.py` | Fábrica de proveedores de IA; Gemini usa API REST. |
-| `core/cache.py` | Caché híbrida en memoria y Redis. |
-| `core/rate_limiter.py` | Límites de solicitudes por endpoint. |
-| `core/circuit_breaker.py` | Protección ante errores de SECOP/Datos Abiertos. |
-| `modules/secop/soda_client.py` | Consulta, normalización y sincronización de SECOP/PAA. |
-| `modules/matching/engine.py` | Reglas de evaluación de compatibilidad. |
-| `modules/documents/` | Extracción PDF/RUP, perfil de proponente, texto y embeddings. |
-| `modules/agents/workflows.py` | Flujos de chat y auditoría de expedientes. |
-| `modules/payments/` | Integración y webhook de Wompi. |
-| `db/schema.sql` | Modelo relacional, RLS, índices y pgvector. |
+| `src/main.rs` | Rutas, servidor, CORS y middleware. |
+| `src/core/` | Acceso, caché, límites, Gemini y PostgREST. |
+| `src/modules/secop/` | Consulta, normalización y sincronización de SECOP. |
+| `src/modules/tenders/` y `src/modules/agents/` | Evaluación y chat de licitaciones. |
+| `src/modules/documents/` | Diagnóstico, extracción de PDF y DOCX, RUP y ficha del proponente. |
+| `src/modules/payments.rs` y `src/modules/alerts.rs` | Wompi y alertas programadas. |
+| `supabase/sql/schema.sql` | Modelo relacional, índices y pgvector. |
 
 ### Frontend: `apps/web/src`
 
@@ -177,9 +176,9 @@ La documentación interactiva se expone automáticamente al iniciar el backend e
 
 #### Activar las alertas de mínima cuantía
 
-1. Aplica `apps/api/app/db/email_alerts.sql` en el proyecto Supabase después de `supabase_users_sync.sql`.
+1. Aplica `supabase/sql/email_alerts.sql` en el proyecto Supabase después de `supabase_users_sync.sql`.
 2. Configura un remitente en el backend. Para usar una cuenta de Gmail existente, sigue los pasos de **Envío con Gmail**. Para Resend, configura `ALERTS_EMAIL_PROVIDER=resend`, `RESEND_API_KEY` y `ALERTS_FROM_EMAIL` con una dirección de un dominio verificado en Resend. Genera un secreto aleatorio de al menos 32 caracteres para `LICITIA_ALERTS_TOKEN` y despliega la API y la web.
-3. En Supabase Vault, guarda el mismo secreto como `licitia_alerts_token` y la URL HTTPS base de la API como `licitia_alerts_api_url`. Aplica `apps/api/app/db/email_alerts_schedule.sql` para programar el inicio diario a las 6:30 a. m. de Colombia y los reintentos hasta las 7:30 a. m. Los horarios del script están en UTC.
+3. En Supabase Vault, guarda el mismo secreto como `licitia_alerts_token` y la URL HTTPS base de la API como `licitia_alerts_api_url`. Aplica `supabase/sql/email_alerts_schedule.sql` para programar el inicio diario a las 6:30 a. m. de Colombia y los reintentos hasta las 7:30 a. m. Los horarios del script están en UTC.
 4. En el dashboard, abre **Alertas de mínima cuantía**, selecciona los departamentos y los códigos UNSPSC y activa el envío. La empresa recibe un correo en la dirección confirmada del propietario o administrador que guardó las preferencias, únicamente en los días con coincidencias.
 
 El resumen usa las invitaciones de SECOP II que siguen en fase de ofertas, con fecha de cierre futura y una categoría UNSPSC principal compatible con el rubro elegido. Bogotá D. C. se trata como una jurisdicción independiente de Cundinamarca. Se muestran hasta 25 invitaciones, ordenadas por cierre próximo.
@@ -222,9 +221,9 @@ El esquema contiene índices para las consultas habituales, políticas RLS y un 
 
 ## 8. Configuración de variables de entorno
 
-No se deben versionar claves privadas ni secretos. Cree un archivo `apps/api/.env` para el backend y, si corresponde, `apps/web/.env.local` para la web.
+No se deben versionar claves privadas ni secretos. Cree un archivo `apps/api-rust/.env` para el backend y, si corresponde, `apps/web/.env.local` para la web.
 
-### Backend: `apps/api/.env`
+### Backend: `apps/api-rust/.env`
 
 ```dotenv
 # IA
@@ -310,7 +309,7 @@ npm run build
 ## 10. Despliegue
 
 - La web contiene una configuración de reescritura para Vercel en `apps/web/vercel.json`, adecuada para una SPA.
-- La API puede desplegarse como contenedor; el `Dockerfile` expone el puerto 8000 y ejecuta Uvicorn.
+- Docker Compose publica el puerto 8000 y ejecuta el binario `licitia-api`.
 - Antes de producción se deben configurar explícitamente dominios CORS permitidos, secretos, base de datos, Redis, webhooks Wompi y la URL pública del backend.
 
 ## 11. Seguridad y consideraciones operativas

@@ -289,7 +289,7 @@ export async function fetchLiveTenders(
     return localCached;
   }
 
-  // 1. Intentar consultar el backend de FastAPI (con caché híbrida L1/L2, GZip y Circuit Breaker)
+  // 1. Intentar consultar el backend Laravel Rust (con caché híbrida L1/L2, GZip y Circuit Breaker)
   try {
     const params = new URLSearchParams();
     params.set('limit', String(limit));

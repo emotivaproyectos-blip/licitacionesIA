@@ -28,7 +28,7 @@ docker run --rm -d --name licitia-redis-pilot -p 127.0.0.1:6381:6379 redis:7-alp
 docker stop licitia-redis-pilot
 ```
 
-La prueba arranca dos réplicas Rust y una instancia FastAPI. Una réplica Rust lee `REDIS_URL` desde `.env`. La prueba comprueba CORS y gzip en ambas rutas, verifica que `secop/live` tiene su propia cuota compartida y que la segunda réplica puede servir respuestas en caché después de detener la fuente. También comprueba el contador local al perder acceso a Redis.
+La prueba arranca dos réplicas de Laravel Rust. Una réplica Rust lee `REDIS_URL` desde `.env`. La prueba comprueba CORS y gzip en ambas rutas, verifica que `secop/live` tiene su propia cuota compartida y que la segunda réplica puede servir respuestas en caché después de detener la fuente. También comprueba el contador local al perder acceso a Redis.
 
 En la ejecución con Redis 7.4.11 para Windows, las tres instancias admitieron exactamente 120 de 126 peticiones concurrentes del mismo cliente en `tenders` y las 6 restantes devolvieron `429`. Después de detener la fuente, Rust sirvió respuestas desde la caché compartida, la captura compartida y la captura previa escrita por FastAPI. Un arranque sin capturas recuperó el catálogo incorporado. Los 18 casos de contrato de ambas rutas coincidieron en respuesta JSON y código HTTP.
 
@@ -85,7 +85,7 @@ El piloto compara las respuestas con FastAPI y verifica el comportamiento con un
 
 `GET /api/v1/secop/minima-cuantia` acepta `limit` (35 por defecto), `department` y `q`. Devuelve el DTO de SECOP y aplica los filtros de vigencia y modalidad a las consultas en vivo de SECOP II. Cuando la fuente falla o devuelve una lista vacía, la ruta conserva el respaldo general del cliente, que puede incluir otras modalidades.
 
-`pilot/compare.py --verify-only` compara los filtros y errores de validación con FastAPI. El siguiente comando verifica un proceso público de Antioquia y su modalidad y fecha de cierre en Datos Abiertos.
+`pilot/compare.py --verify-only` verifica los filtros y errores de validación de Laravel Rust. El siguiente comando verifica un proceso público de Antioquia y su modalidad y fecha de cierre en Datos Abiertos.
 
 ```powershell
 .\.venv\Scripts\python.exe pilot/check_live_secop.py target/release/licitia-api.exe --path /api/v1/secop/minima-cuantia --department Antioquia --search MC-ANT-00192-2026
@@ -191,9 +191,9 @@ Laravel Rust ejecuta la extracción nativa de PDF en un proceso hijo del mismo b
 - La ficha conserva las plantillas editables y la confirmación para mínima cuantía. El binario incorpora las plantillas de persona natural y jurídica y rellena sus campos en Rust. La lectura de PDF y DOCX usa el proceso hijo nativo y el cupo `account_document`.
 - El diagnóstico de pliegos valida los lotes de páginas, usa `gemini-flash-lite-latest` y verifica las citas con el texto original. Conserva el reintento ante un `503` de Gemini y el cupo `tender_diagnosis`. La ruta de soporte conserva el registro del ticket y la respuesta del servicio original.
 - El resumen diario usa el token `LICITIA_ALERTS_TOKEN`, la ventana de 06:30 a 08:00 en Bogotá, las tablas de alertas de Supabase y `ALERTS_EMAIL_PROVIDER` (`resend` o `gmail`). Conserva la reserva por empresa y fecha y la protección ante envíos duplicados. El programador de Supabase debe apuntar al servicio que atienda la API.
-- El webhook Wompi exige una firma válida. Cuando usa Supabase, consulta la transacción con `WOMPI_PRIVATE_KEY` y valida el importe del plan antes de actualizar la suscripción. Resuelve el prefijo de organización que genera el frontend y conserva la identidad de la transacción en los reintentos. La simulación de Sandbox afecta el estado de prueba en memoria del proceso.
+- El webhook Wompi exige una firma válida. Cuando usa Supabase, consulta la transacción con `WOMPI_PRIVATE_KEY` y valida el importe del plan antes de actualizar la suscripción. Resuelve el prefijo de organización que genera el frontend y conserva la identidad de la transacción en los reintentos. La ruta de simulación devuelve HTTP 410. Sandbox usa el webhook firmado de Wompi.
 
-Las 11 rutas se comprueban con FastAPI y proveedores locales mediante el piloto. La prueba también comprueba que una solicitud de webhook sin firma se rechaza y que el reenvío de un evento firmado conserva una sola transacción en el servicio de prueba.
+El piloto comprueba la ficha, el diagnóstico, soporte, alertas y pagos con Laravel Rust y proveedores locales. La prueba también comprueba que una solicitud de webhook sin firma se rechaza y que el reenvío de un evento firmado conserva una sola transacción en el servicio de prueba.
 
 ```powershell
 .\.venv\Scripts\python.exe pilot/check_remaining_routes.py target/release/licitia-api.exe
@@ -203,6 +203,8 @@ Para probar el frontend con el binario local, inicia Laravel Rust y arranca Vite
 
 ## Desplegar el backend
 
+Los scripts de esquema y Supabase se conservan en `supabase/sql`. Las pruebas de acceso están en `supabase/tests`. En local, usa `apps/api-rust/.env` con base en `.env.example`. Si ya tenías configuración local, traslada las variables que correspondan del archivo anterior. Compose puede arrancar sin este archivo para las comprobaciones públicas.
+
 El contenedor de `apps/api-rust` compila a partir de `Cargo.lock` y lleva el binario, los certificados TLS y la base de zonas horarias. `docker compose -f docker/docker-compose.yml up -d --build api` ejecuta la API con el Redis de Compose y expone el puerto `8000`.
 
 En Render, usa el servicio existente para conservar el dominio. El runtime es `Docker`, el directorio raíz es `apps/api-rust`, el contexto es `.` y el Dockerfile es `./Dockerfile`. Usa `/` como comprobación de salud. El contenedor escucha en `0.0.0.0` y lee el puerto de `PORT`.
@@ -211,7 +213,7 @@ Conserva las variables del servicio, incluidas las de Supabase, Gemini, SECOP, o
 
 Guarda el identificador del despliegue activo antes del cambio. Después de que Render active el nuevo despliegue, comprueba que `GET /` devuelve `X-Licitia-Runtime: laravel-rust`, y prueba la salud de caché, una consulta SECOP y la descarga de una ficha DOCX. Si falla una comprobación, restaura el despliegue anterior desde el historial de Render.
 
-## Ejecutar la comparación
+## Pruebas de contrato y rendimiento
 
 Desde `apps/api-rust`, con Rust 1.99 o superior, Python 3.13 y Node.js. En Windows, ejecutar Cargo desde una terminal con las herramientas C++ x64 de Visual Studio.
 
@@ -224,9 +226,9 @@ cargo build --locked --release
 
 En Linux, usar `.venv/bin/python` y `target/release/licitia-api`. `--verify-only` ejecuta solo la verificación del contrato HTTP.
 
-El piloto arranca una fuente SODA de prueba con licitaciones sintéticas y ejecuta cada API por separado. FastAPI usa el handler y su cliente originales. Ambos clientes consultan los mismos dos conjuntos SODA de prueba. La prueba mide respuestas HTTP completas con conexiones persistentes, un proceso por API y un hilo de trabajo de Tokio. Se ejecutan tres rondas de cinco segundos por escenario, alternando el orden de ejecución. El archivo JSON registra latencia p50, p95 y p99, solicitudes exitosas por segundo, errores, CPU del proceso HTTP y pico de memoria residente.
+El piloto arranca una fuente SODA sintética en la máquina local y verifica Laravel Rust. El informe de carga incluye latencias p50, p95 y p99, solicitudes exitosas por segundo, errores, CPU y memoria. Los proveedores simulados de las pruebas usan Python y Uvicorn.
 
-La comparación usa memoria local en el escenario con caché y desactiva la caché en el otro. El generador actúa como proxy local de confianza y simula múltiples IP para distribuir las peticiones dentro de la cuota de cada cliente. Las solicitudes piden JSON sin compresión. La medición usa la fuente local en ambos casos.
+Para repetir la comparación histórica, define `LICITIA_LEGACY_API_ROOT` con el directorio `apps/api` de un checkout separado del commit `792d7f6`. Instala también sus dependencias de prueba. `compare.py` y `check_remaining_routes.py` comparan ambos runtimes con `--compare-legacy`. Los otros scripts de paridad con FastAPI descritos arriba usan ese checkout histórico.
 
 ## Resultados del piloto local
 
