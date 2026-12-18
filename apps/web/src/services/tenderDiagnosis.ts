@@ -38,7 +38,7 @@ export function mentionsProcessReference(pages: PdfTextPage[], processNumber: st
   return pages.some(({ text }) => ` ${normalizeProcurementText(text)} `.includes(` ${reference} `));
 }
 
-export function groupDiagnosisPages(pages: PdfTextPage[]): { batches: PdfTextPage[][]; skipped: number[] } {
+export function groupDiagnosisPages(pages: PdfTextPage[], maxPages = MAX_BATCH_PAGES): { batches: PdfTextPage[][]; skipped: number[] } {
   const batches: PdfTextPage[][] = [];
   const skipped: number[] = [];
   let batch: PdfTextPage[] = [];
@@ -48,7 +48,7 @@ export function groupDiagnosisPages(pages: PdfTextPage[]): { batches: PdfTextPag
       skipped.push(page.page);
       continue;
     }
-    if (batch.length === MAX_BATCH_PAGES || length + page.text.length > MAX_BATCH_TEXT) {
+    if (batch.length === maxPages || length + page.text.length > MAX_BATCH_TEXT) {
       batches.push(batch);
       batch = [];
       length = 0;
@@ -97,6 +97,12 @@ export async function fetchOfficialTenderPdf(
 }
 
 class DiagnosisUnavailable extends Error {}
+class DiagnosisBlocked extends Error {}
+
+function canRetryAnalysis(error: unknown): boolean {
+  return error instanceof DiagnosisUnavailable || error instanceof TypeError
+    || (error instanceof DOMException && error.name === 'TimeoutError');
+}
 
 async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortSignal): Promise<DiagnosisBatchResult> {
   const { apiAuthorization } = await import('./supabase');
@@ -107,10 +113,10 @@ async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortSignal):
     signal: AbortSignal.any([signal, AbortSignal.timeout(50_000)]),
   });
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403) throw new Error('Inicia sesión nuevamente para analizar el pliego.');
-    if (response.status === 429) throw new Error('Se alcanzó el límite de análisis. Intenta nuevamente en un minuto.');
+    if (response.status === 401 || response.status === 403) throw new DiagnosisBlocked('Inicia sesión nuevamente para analizar el pliego.');
+    if (response.status === 429) throw new DiagnosisBlocked('Se alcanzó el límite de análisis. Intenta nuevamente en un minuto.');
     const message = 'El servicio de análisis no pudo leer estas páginas.';
-    if (response.status === 503) throw new DiagnosisUnavailable(message);
+    if (response.status === 502 || response.status === 503 || response.status === 504) throw new DiagnosisUnavailable(message);
     throw new Error(message);
   }
   const result: DiagnosisBatchResult = await response.json();
@@ -134,7 +140,7 @@ export async function analyzeDiagnosisBatch(pages: PdfTextPage[], signal: AbortS
 
   const first = await attempt(pages);
   const shouldSplit = 'error' in first
-    ? first.error instanceof DiagnosisUnavailable
+    ? canRetryAnalysis(first.error)
     : first.result.incomplete && first.result.requirements.length === 0;
   if (!shouldSplit || pages.length < 2) return [first];
 
@@ -143,6 +149,81 @@ export async function analyzeDiagnosisBatch(pages: PdfTextPage[], signal: AbortS
     await attempt(pages.slice(0, middle)),
     await attempt(pages.slice(middle)),
   ];
+}
+
+interface DocumentDiagnosis {
+  requirements: CitedRequirement[];
+  skipped: number[];
+  pending: { pages: number[]; message: string | null }[];
+}
+
+export async function analyzeDiagnosisDocument(
+  pages: PdfTextPage[],
+  signal: AbortSignal,
+  onBatch: (pages: number[]) => void,
+): Promise<DocumentDiagnosis> {
+  const { batches, skipped } = groupDiagnosisPages(pages, 4);
+  const requirements = new Map<string, CitedRequirement>();
+  const readable = new Map(batches.flat().map(page => [page.page, page]));
+  const outstanding = new Map(Array.from(readable.keys(), page => [page, {
+    retry: true,
+    message: null as string | null,
+  }]));
+
+  let stopped: string | undefined;
+  scan: for (const batchSize of [4, 2, 1]) {
+    const remaining = Array.from(readable.values()).filter(page => outstanding.get(page.page)?.retry);
+    let plan = batchSize === 4 ? batches : groupDiagnosisPages(remaining, batchSize).batches;
+    if (batchSize === 1) {
+      plan = remaining.map(page => {
+        const neighbors = [readable.get(page.page - 1), page, readable.get(page.page + 1)]
+          .filter((candidate): candidate is PdfTextPage => candidate !== undefined);
+        return groupDiagnosisPages(neighbors, 3).batches
+          .find(group => group.some(candidate => candidate.page === page.page)) ?? [page];
+      });
+    }
+    for (const batch of plan) {
+      signal.throwIfAborted();
+      const requested = batch.filter(page => outstanding.get(page.page)?.retry);
+      if (!requested.length) continue;
+      onBatch(requested.map(page => page.page));
+      for (const attempt of await analyzeDiagnosisBatch(batch, signal)) {
+        const pending = attempt.pages.filter(page => outstanding.get(page)?.retry);
+        if ('error' in attempt) {
+          const message = attempt.error instanceof Error ? attempt.error.message : 'Análisis pendiente.';
+          const retry = canRetryAnalysis(attempt.error);
+          for (const page of pending) outstanding.set(page, { retry, message });
+          if (attempt.error instanceof DiagnosisBlocked) {
+            stopped = message;
+            break scan;
+          }
+          continue;
+        }
+
+        for (const row of attempt.result.requirements) {
+          const key = JSON.stringify([row.page, row.quote || row.title]);
+          if (!requirements.has(key)) requirements.set(key, row);
+        }
+        for (const page of pending) {
+          if (attempt.result.incomplete) outstanding.set(page, { retry: true, message: null });
+          else outstanding.delete(page);
+        }
+      }
+    }
+  }
+
+  const grouped = new Map<string | null, number[]>();
+  for (const [page, state] of outstanding) {
+    const message = state.message ?? stopped ?? null;
+    const group = grouped.get(message) ?? [];
+    group.push(page);
+    grouped.set(message, group);
+  }
+  return {
+    requirements: Array.from(requirements.values()),
+    skipped,
+    pending: Array.from(grouped, ([message, pages]) => ({ pages, message })),
+  };
 }
 
 const metricLabels = {

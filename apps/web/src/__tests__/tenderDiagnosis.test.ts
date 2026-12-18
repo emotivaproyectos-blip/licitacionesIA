@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { analyzeDiagnosisBatch, fetchOfficialTenderPdf, groupDiagnosisPages, mentionsProcessReference, verifyCompanySupport, type CitedRequirement } from '../services/tenderDiagnosis.ts';
+import { analyzeDiagnosisBatch, analyzeDiagnosisDocument, fetchOfficialTenderPdf, groupDiagnosisPages, mentionsProcessReference, verifyCompanySupport, type CitedRequirement } from '../services/tenderDiagnosis.ts';
 import { supabase } from '../services/supabase.ts';
 import type { VaultDocument } from '../services/companyVaultService.ts';
 
@@ -111,4 +111,54 @@ test('an incomplete empty diagnosis is split but a complete empty result is kept
   assert.deepEqual(attempts.map(attempt => attempt.pages), [[1], [2]]);
   const complete = await analyzeDiagnosisBatch(pages, new AbortController().signal);
   assert.deepEqual(complete.map(attempt => attempt.pages), [[1, 2]]);
+});
+
+test('document recovery retries only pending pages and retains verified requirements', async (context) => {
+  const sent: number[][] = [];
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  context.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    const pages = JSON.parse(String(options.body)).pages as Array<{ page: number }>;
+    sent.push(pages.map(({ page }) => page));
+    return Response.json({ requirements: pages.some(page => page.page === 6) ? [requirement] : [],
+      incomplete: sent.length === 1 });
+  });
+
+  const pages = [5, 6, 7, 8, 9, 10].map(page => ({ page, text: 'Texto legible del pliego' }));
+  const result = await analyzeDiagnosisDocument(pages, new AbortController().signal, () => {});
+  assert.deepEqual(sent, [[5, 6, 7, 8], [9, 10], [5, 6], [7, 8]]);
+  assert.deepEqual(result, { requirements: [requirement], skipped: [], pending: [] });
+});
+
+test('document recovery stops after a rate limit and keeps pages visibly pending', async (context) => {
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  const fetch = context.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 429 }));
+  const pages = [1, 2, 3, 4, 5, 6].map(page => ({ page, text: 'Texto legible del pliego' }));
+  const result = await analyzeDiagnosisDocument(pages, new AbortController().signal, () => {});
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(result.pending[0].pages, [1, 2, 3, 4, 5, 6]);
+  assert.match(result.pending[0].message ?? '', /límite de análisis/);
+});
+
+test('the final retry uses adjacent context without reopening completed pages', async (context) => {
+  const sent: number[][] = [];
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  context.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    const pages = JSON.parse(String(options.body)).pages as Array<{ page: number }>;
+    sent.push(pages.map(({ page }) => page));
+    return Response.json({ requirements: [requirement], incomplete: sent.length === 1 || sent.length === 3 });
+  });
+
+  const pages = [5, 6, 7, 8].map(page => ({ page, text: 'Texto legible del pliego' }));
+  const result = await analyzeDiagnosisDocument(pages, new AbortController().signal, () => {});
+  assert.deepEqual(sent, [[5, 6, 7, 8], [5, 6], [7, 8], [6, 7, 8]]);
+  assert.deepEqual(result, { requirements: [requirement], skipped: [], pending: [] });
 });

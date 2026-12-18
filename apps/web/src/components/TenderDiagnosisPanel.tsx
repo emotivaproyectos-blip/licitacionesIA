@@ -3,7 +3,7 @@ import { FileSearch, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
 import { getVaultDocumentKind, isUsableVaultDocument, loadCompanyVault, type VaultDocument } from '../services/companyVaultService';
 import { normalizeProcurementText } from '../services/procurementModalities';
 import {
-  analyzeDiagnosisBatch, fetchOfficialTenderPdf, groupDiagnosisPages, mentionsProcessReference, relatedVaultSupports, verifyCompanySupport,
+  analyzeDiagnosisDocument, fetchOfficialTenderPdf, mentionsProcessReference, relatedVaultSupports, verifyCompanySupport,
   type CitedRequirement, type CompanyEvidence,
 } from '../services/tenderDiagnosis';
 import { readVaultFile } from '../services/vaultFiles';
@@ -163,25 +163,20 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
           if (processNumber && !mentionsProcessReference(pages, processNumber)) {
             scanNotes.push(`${source.name} · Verifica que el archivo corresponda al proceso ${processNumber}. La referencia no aparece en el texto leído.`);
           }
-          const { batches, skipped } = groupDiagnosisPages(pages);
-          if (skipped.length) scanNotes.push(`${source.name} · Páginas sin texto legible o demasiado extensas: ${skipped.join(', ')}.`);
-          for (const batch of batches) {
-            signal.throwIfAborted();
-            const range = batch.map(page => page.page).join(', ');
-            setProgress(`${source.name} · Analizando páginas ${range} de ${pages.length}…`);
-            const attempts = await analyzeDiagnosisBatch(batch, signal);
-            for (const attempt of attempts) {
-              const analyzedRange = attempt.pages.join(', ');
-              if ('error' in attempt) {
-                interrupted = true;
-                const message = attempt.error instanceof Error ? attempt.error.message : 'Análisis pendiente.';
-                scanNotes.push(`${source.name} · Páginas ${analyzedRange}. ${message}`);
-                continue;
-              }
-
-              rows.push(...attempt.result.requirements.map(requirement => ({ ...requirement, source })));
-              if (attempt.result.incomplete) scanNotes.push(`${source.name} · Revisión parcial en las páginas ${analyzedRange}.`);
-            }
+          const result = await analyzeDiagnosisDocument(pages, signal, numbers => {
+            setProgress(`${source.name} · Analizando páginas ${numbers.join(', ')} de ${pages.length}…`);
+          });
+          rows.push(...result.requirements.map(requirement => ({ ...requirement, source })));
+          if (result.skipped.length) {
+            interrupted = true;
+            scanNotes.push(`${source.name} · Páginas sin texto legible o demasiado extensas: ${result.skipped.join(', ')}.`);
+          }
+          if (result.pending.length) interrupted = true;
+          for (const { pages: pending, message } of result.pending) {
+            const range = pending.join(', ');
+            scanNotes.push(message
+              ? `${source.name} · Páginas ${range}. ${message}`
+              : `${source.name} · Revisión parcial en las páginas ${range}.`);
           }
         } catch (failure) {
           signal.throwIfAborted();
