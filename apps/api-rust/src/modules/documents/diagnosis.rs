@@ -22,7 +22,10 @@ const PROMPT: &str = concat!(
     "En las tablas, separa los criterios y medios de acreditación independientes. ",
     "Una portada, un índice o una página informativa legible sin requisitos tiene requirements vacío e incomplete false. ",
     "Marca incomplete solo si el texto entregado impide identificar una condición de esa página o quedaron requisitos sin extraer. ",
-    "Una referencia a otra parte del pliego no significa que la página esté incompleta si el requisito es verificable aquí."
+    "Una referencia a otra parte del pliego no significa que la página esté incompleta si el requisito es verificable aquí. ",
+    "Los títulos y las entradas de un índice, con puntos de guía y numeración de destino, son referencias y no cláusulas. ",
+    "Si una página contiene únicamente portada o entradas del índice, devuelve requirements vacío e incomplete false incluso si los encabezados mencionan requisitos. ",
+    "Señala una exigencia solo donde aparece su texto normativo o contractual, no donde figura su título."
 );
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:(?:numeral|literal)\s+)?(\d{1,2}(?:\.\d{1,3}){1,6}|(?:\d{1,2}|[a-z])[.)])[.)]?\s+([^\W\d_])").unwrap());
 
