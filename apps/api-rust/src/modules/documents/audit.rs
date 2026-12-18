@@ -123,6 +123,7 @@ fn pdf_error(error: PdfError) -> Response {
         PdfError::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "La descarga automática está disponible para SECOP II. Para este expediente, puedes cargar el PDF manualmente."),
         PdfError::InvalidNotice => (StatusCode::UNPROCESSABLE_ENTITY, "La ficha no contiene un identificador válido del expediente de SECOP II."),
         PdfError::NotPublished => (StatusCode::NOT_FOUND, "SECOP II no muestra un pliego o invitación pública en PDF en este expediente."),
+        PdfError::AccessRestricted => (StatusCode::FAILED_DEPENDENCY, "SECOP II restringió el acceso automatizado al expediente o al archivo. Intenta cuando la descarga pública vuelva a estar disponible."),
         PdfError::Unavailable => (StatusCode::BAD_GATEWAY, "SECOP II no permitió consultar el documento en este momento. Intenta nuevamente o carga el PDF."),
         PdfError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "El pliego oficial supera los 15 MB. Puedes cargar manualmente una copia PDF más ligera."),
         PdfError::NotPdf => (StatusCode::UNPROCESSABLE_ENTITY, "SECOP II no devolvió un PDF legible para el pliego publicado."),

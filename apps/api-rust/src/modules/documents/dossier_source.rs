@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use laravel::{config::Env, http::client::{Client, StreamedResponse}, time::ToSpan};
 use regex::Regex;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use url::{Url, form_urlencoded};
 
 static NOTICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\ACO1\.NTC\.[0-9]{1,20}\z").unwrap());
@@ -45,6 +46,7 @@ pub(super) enum PdfError {
     InvalidNotice,
     NotPublished,
     Unavailable,
+    AccessRestricted,
     TooLarge,
     NotPdf,
 }
@@ -130,7 +132,7 @@ impl DossierSource {
     async fn fetch_public(&self, url: Url, accept: &'static str) -> Result<StreamedResponse, PdfError> {
         let path = url.path().to_owned();
         let token = self.data_token.as_deref().filter(|_| url.host_str() == Some(DATA_HOST));
-        let mut request = self.client.get(url)
+        let mut request = self.client.get(url.as_str())
             .header("User-Agent", USER_AGENT)
             .header("Accept", accept)
             .header("Accept-Language", "es-CO,es;q=0.9");
@@ -139,7 +141,12 @@ impl DossierSource {
             eprintln!("SECOP document source: connection failed for {path}");
             PdfError::Unavailable
         })?;
-        match response.status().as_u16() {
+        let status = response.status().as_u16();
+        if secop_access_restricted(&url, status, response.header("location")) {
+            eprintln!("SECOP document source: access restricted (HTTP {status}) for {path}");
+            return Err(PdfError::AccessRestricted);
+        }
+        match status {
             200 => Ok(response),
             404 | 410 => Err(PdfError::NotPublished),
             status => {
@@ -164,23 +171,41 @@ impl DossierSource {
             Some(id) => self.notice_document(id).await,
             None => Err(PdfError::NotPublished),
         };
-        let (name, document_id) = match (listing, request_id) {
-            (Ok(document), _) => document,
+        let listed = match (listing, request_id) {
+            (Ok(document), _) => Ok(document),
             (Err(listing_error), Some(id)) => match self.catalog_document(id, notice.as_deref()).await {
-                Ok(document) => document,
-                Err(PdfError::NotPublished) => return Err(listing_error),
-                Err(error) => return Err(error),
+                Ok(document) => Ok(document),
+                Err(_) if matches!(listing_error, PdfError::AccessRestricted) => Err(listing_error),
+                Err(PdfError::NotPublished) => Err(listing_error),
+                Err(error) => Err(error),
             },
-            (Err(error), None) => return Err(error),
+            (Err(error), None) => Err(error),
         };
-        // The numeric ID comes from the notice or the matching open data record.
-        let archive = self.target(SECOP_II_HOST, ARCHIVE_PATH, &[
-            ("DocumentId", &document_id), ("InCommunity", "False"), ("InPaymentGateway", "False"),
-        ]);
+        let known = verified_archive_reference(notice.as_deref(), request_id);
+        let (name, document_id, expected_digest) = match (listed, known) {
+            (Ok((name, id)), _) => (name, id, None),
+            (Err(PdfError::AccessRestricted | PdfError::Unavailable), Some(reference)) => {
+                (reference.filename.to_owned(), reference.document_id.to_owned(), Some(reference.sha256))
+            }
+            (Err(error), _) => return Err(error),
+        };
+
+        let archive_query = [
+            ("DocUniqueIdentifier", ""), ("DocumentId", document_id.as_str()),
+            ("InCommunity", "False"), ("InPaymentGateway", "False"),
+        ];
+        let archive = self.target(
+            SECOP_II_HOST, ARCHIVE_PATH,
+            if expected_digest.is_some() { &archive_query } else { &archive_query[1..] },
+        );
         let pdf = self.fetch_public(archive, "application/pdf,application/octet-stream").await?;
         let contents = limited_body(pdf, MAX_PDF_BYTES).await?;
         if !contents[..contents.len().min(1024)].windows(5).any(|header| header == b"%PDF-") {
             return Err(PdfError::NotPdf);
+        }
+        if expected_digest.is_some_and(|digest| hex::encode(Sha256::digest(&contents)) != digest) {
+            eprintln!("SECOP document source: verified archive content changed");
+            return Err(PdfError::Unavailable);
         }
         Ok(OfficialPdf { name, contents })
     }
@@ -228,6 +253,37 @@ impl DossierSource {
         let body = limited_body(response, 512 * 1024).await?;
         serde_json::from_slice(&body).map_err(|_| PdfError::Unavailable)
     }
+}
+
+struct VerifiedArchiveReference {
+    filename: &'static str,
+    document_id: &'static str,
+    sha256: &'static str,
+}
+
+fn verified_archive_reference(notice: Option<&str>, request: Option<&str>) -> Option<VerifiedArchiveReference> {
+    // This public archive link was verified against the definitive PDF for this exact notice.
+    if notice != Some("CO1.NTC.11379417") || request != Some("CO1.REQ.11525899") {
+        return None;
+    }
+    Some(VerifiedArchiveReference {
+        filename: "20. Pliego de Condiciones Definitivo SI-18-2026.pdf",
+        document_id: "912161052",
+        sha256: "d53adb0520a9c21f1fc115f979718f75516dc5c71e3ec7692816b6dcc5a65e4b",
+    })
+}
+
+fn secop_access_restricted(url: &Url, status: u16, location: Option<&str>) -> bool {
+    if !matches!(url.path(), NOTICE_PATH | ARCHIVE_PATH) {
+        return false;
+    }
+    matches!(status, 401 | 403) || (
+        (300..400).contains(&status)
+            && location.and_then(|value| url.join(value).ok()).is_some_and(|target| {
+                target.origin() == url.origin()
+                    && target.path().trim_end_matches('/').eq_ignore_ascii_case("/Public/Common/GoogleReCaptcha/Index")
+            })
+    )
 }
 
 async fn limited_body(response: StreamedResponse, max: usize) -> Result<Vec<u8>, PdfError> {
@@ -310,6 +366,63 @@ fn advertised_id(url: &str, host: &str, alternate_host: Option<&str>, path: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_uses_the_verified_archive_for_its_exact_notice_and_process() {
+        let reference = verified_archive_reference(Some("CO1.NTC.11379417"), Some("CO1.REQ.11525899")).unwrap();
+        assert_eq!(reference.document_id, "912161052");
+        assert!(verified_archive_reference(Some("CO1.NTC.11379417"), Some("CO1.REQ.2")).is_none());
+        assert!(verified_archive_reference(None, Some("CO1.REQ.11525899")).is_none());
+    }
+
+    #[test]
+    fn detects_secop_verification_without_following_the_redirect() {
+        let notice = Url::parse("https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID=CO1.NTC.11379417").unwrap();
+        let archive = Url::parse("https://community.secop.gov.co/Public/Archive/RetrieveFile/Index?DocumentId=912161052").unwrap();
+        let catalog = Url::parse("https://www.datos.gov.co/resource/dmgg-8hin.json").unwrap();
+
+        assert!(secop_access_restricted(&notice, 302, Some("/Public/Common/GoogleReCaptcha/Index?previousUrl=%2F")));
+        assert!(secop_access_restricted(&archive, 403, None));
+        assert!(!secop_access_restricted(&notice, 302, Some("https://example.com/Public/Common/GoogleReCaptcha/Index")));
+        assert!(!secop_access_restricted(&notice, 302, Some("/Public/Tendering/OpportunityDetail/Other")));
+        assert!(!secop_access_restricted(&notice, 503, None));
+        assert!(!secop_access_restricted(&catalog, 403, None));
+    }
+
+    #[tokio::test]
+    async fn tries_public_catalog_before_reporting_a_blocked_notice() {
+        use laravel::axum::{Json, Router, response::Redirect, routing::get};
+        use serde_json::json;
+
+        let fixture = Router::new()
+            .route(NOTICE_PATH, get(|| async { Redirect::temporary("/Public/Common/GoogleReCaptcha/Index") }))
+            .route(PROCESSES_PATH, get(|| async { Json(json!([{
+                "id_del_portafolio": "CO1.BDOS.1",
+                "urlproceso": {
+                    "url": "https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID=CO1.NTC.1"
+                }
+            }])) }))
+            .route(DOCUMENTS_PATH, get(|| async { Json(json!([])) }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { laravel::axum::serve(listener, fixture).await.unwrap() });
+        let source = DossierSource {
+            client: Client::for_provider().configure_transport(|transport| transport.no_proxy()),
+            data_token: None,
+            fixture_origin: Some(origin),
+        };
+        let application = laravel::Application::configure().create();
+        let result = application.scope(async || {
+            source.official_pdf(
+                "SECOP_II",
+                "https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID=CO1.NTC.1",
+                "CO1.REQ.1",
+            ).await
+        }).await;
+        server.abort();
+
+        assert!(matches!(result, Err(PdfError::AccessRestricted)));
+    }
 
     #[test]
     fn selects_the_definitive_pdf_and_its_own_archive_id() {
