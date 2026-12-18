@@ -12,6 +12,7 @@ import {
   formatEntityName 
 } from '../../lib/procurementTextFormatter';
 import { TenderDiagnosisPanel } from '../TenderDiagnosisPanel';
+import { TenderSecopQueries } from './TenderSecopQueries';
 import type { VaultDocument } from '../../services/companyVaultService';
 
 export interface TenderDetailDrawerProps {
@@ -585,11 +586,7 @@ export function TenderDetailDrawer({
             }`}
           >
             <Bot className="w-3.5 h-3.5" />
-            <span>Asistente Legal IA (Gemini)</span>
-            <span className="px-2 py-0.5 bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300 text-[10px] font-bold rounded-full flex items-center gap-1">
-              {!planLimits.hasRagAssistant && <Lock className="w-2.5 h-2.5" />}
-              <span>Pliegos</span>
-            </span>
+            <span>Consultas de la licitación</span>
           </button>
 
           <button
@@ -741,8 +738,20 @@ export function TenderDetailDrawer({
             </section>
           )}
 
-          {/* PESTAÑA: ASISTENTE LEGAL IA */}
           {activeTab === 'asistente' && (
+            <div className="mb-3 space-y-3">
+              <TenderSecopQueries key={tender.source_platform + ':' + tender.secop_id} tender={tender} />
+              {!planLimits.hasRagAssistant && (
+                <button type="button" onClick={() => onTriggerPlanGate('rag_assistant')}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold dark:border-slate-800">
+                  <Lock className="h-4 w-4" /> Chat avanzado · Plan Pyme
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* PESTAÑA: ASISTENTE LEGAL IA */}
+          {activeTab === 'asistente' && planLimits.hasRagAssistant && (
             <div className="flex flex-col h-[400px] border border-[#E4EAF3] dark:border-slate-800 rounded-2xl bg-white dark:bg-[#111827] overflow-hidden">
               
               {/* HISTORIAL DE CHAT */}

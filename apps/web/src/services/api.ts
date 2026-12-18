@@ -499,6 +499,48 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
   return parsed;
 }
 
+
+export interface SecopTenderFacts {
+  closingDate: string | null;
+  budgetCop: number | null;
+}
+
+export async function fetchSecopTenderFacts(
+  tender: Pick<TenderDTO, 'secop_id' | 'source_platform'>,
+  signal: AbortSignal,
+): Promise<SecopTenderFacts> {
+  const unavailable = { closingDate: null, budgetCop: null };
+  if (!tender.secop_id) return unavailable;
+
+  const isSecopII = tender.source_platform === 'SECOP_II';
+  const id = isSecopII ? tender.secop_id : tender.secop_id.replace(/^SECOP1\./, '');
+  const validId = isSecopII ? /^CO1\.REQ\.\d{1,20}$/.test(id) : /^\d{2}-\d{1,3}-\d{1,20}$/.test(id);
+  if (!validId) return unavailable;
+
+  const idColumn = isSecopII ? 'id_del_proceso' : 'numero_de_constancia';
+  const budgetColumn = isSecopII ? 'precio_base' : 'cuantia_proceso';
+  const columns = [idColumn, budgetColumn];
+  if (isSecopII) columns.push('fecha_de_recepcion_de');
+
+  const params = new URLSearchParams({ [idColumn]: id, $select: columns.join(','), $limit: '1' });
+  const endpoint = isSecopII ? SODA_SECOP2_URL : SODA_SECOP1_URL;
+  const response = await fetch(endpoint + '?' + params.toString(), {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+  });
+  if (!response.ok) throw new Error('No se pudo consultar el registro oficial de SECOP.');
+
+  const rows = await response.json();
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (row?.[idColumn] !== id) return unavailable;
+
+  const rawBudget = row[budgetColumn];
+  const budget = typeof rawBudget === 'number' || typeof rawBudget === 'string' ? Number(rawBudget) : NaN;
+  return {
+    closingDate: isSecopII && typeof row.fecha_de_recepcion_de === 'string' ? row.fecha_de_recepcion_de : null,
+    budgetCop: Number.isFinite(budget) && budget > 0 ? budget : null,
+  };
+}
+
 export async function fetchSecopTenderById(id: string, signal: AbortSignal): Promise<TenderDTO | null> {
   if (!/^CO1\.REQ\.\d{1,20}$/.test(id)) return null;
   const params = new URLSearchParams({ id_del_proceso: id, $limit: '1' });
