@@ -162,3 +162,25 @@ test('the final retry uses adjacent context without reopening completed pages', 
   assert.deepEqual(sent, [[5, 6, 7, 8], [5, 6], [7, 8], [6, 7, 8]]);
   assert.deepEqual(result, { requirements: [requirement], skipped: [], pending: [] });
 });
+
+test('document recovery preserves pages already completed by the API', async (context) => {
+  const sent: number[][] = [];
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  context.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    const pages = JSON.parse(String(options.body)).pages as Array<{ page: number }>;
+    sent.push(pages.map(({ page }) => page));
+    return Response.json({
+      requirements: [requirement],
+      incomplete: sent.length === 1,
+      pending_pages: sent.length === 1 ? [8] : [],
+    });
+  });
+
+  const pages = [5, 6, 7, 8].map(page => ({ page, text: 'Texto legible del pliego' }));
+  const result = await analyzeDiagnosisDocument(pages, new AbortController().signal, () => {});
+  assert.deepEqual(sent, [[5, 6, 7, 8], [8]]);
+  assert.deepEqual(result, { requirements: [requirement], skipped: [], pending: [] });
+});

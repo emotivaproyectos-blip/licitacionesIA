@@ -18,6 +18,7 @@ export interface CitedRequirement {
 interface DiagnosisBatchResult {
   requirements: CitedRequirement[];
   incomplete: boolean;
+  pending_pages?: number[];
 }
 
 export interface CompanyEvidence {
@@ -120,7 +121,14 @@ async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortSignal):
     throw new Error(message);
   }
   const result: DiagnosisBatchResult = await response.json();
-  if (!Array.isArray(result.requirements) || typeof result.incomplete !== 'boolean') throw new Error('Respuesta de análisis inválida.');
+  if (!Array.isArray(result.requirements) || typeof result.incomplete !== 'boolean') {
+    throw new Error('Respuesta de análisis inválida.');
+  }
+  if (result.pending_pages !== undefined &&
+      (!Array.isArray(result.pending_pages) || result.incomplete !== (result.pending_pages.length > 0)
+        || result.pending_pages.some(page => !pages.some(source => source.page === page)))) {
+    throw new Error('La respuesta no identifica correctamente las páginas pendientes.');
+  }
   return result;
 }
 
@@ -141,14 +149,17 @@ export async function analyzeDiagnosisBatch(pages: PdfTextPage[], signal: AbortS
   const first = await attempt(pages);
   const shouldSplit = 'error' in first
     ? canRetryAnalysis(first.error)
-    : first.result.incomplete && first.result.requirements.length === 0;
+    : first.result.incomplete && first.result.requirements.length === 0
+      && (first.result.pending_pages?.length ?? pages.length) === pages.length;
   if (!shouldSplit || pages.length < 2) return [first];
 
   const middle = Math.ceil(pages.length / 2);
-  return [
-    await attempt(pages.slice(0, middle)),
-    await attempt(pages.slice(middle)),
-  ];
+  const firstHalf = await attempt(pages.slice(0, middle));
+  const secondHalf = pages.slice(middle);
+  if ('error' in firstHalf && firstHalf.error instanceof DiagnosisBlocked) {
+    return [firstHalf, { pages: secondHalf.map(page => page.page), error: firstHalf.error }];
+  }
+  return [firstHalf, await attempt(secondHalf)];
 }
 
 interface DocumentDiagnosis {
@@ -205,7 +216,8 @@ export async function analyzeDiagnosisDocument(
           if (!requirements.has(key)) requirements.set(key, row);
         }
         for (const page of pending) {
-          if (attempt.result.incomplete) outstanding.set(page, { retry: true, message: null });
+          const stillPending = attempt.result.pending_pages?.includes(page) ?? attempt.result.incomplete;
+          if (stillPending) outstanding.set(page, { retry: true, message: null });
           else outstanding.delete(page);
         }
       }

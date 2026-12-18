@@ -106,20 +106,28 @@ def documents(client, bases):
 
 
 def diagnosis(client, bases, fixtures):
+    def checked(batch):
+        responses = [client.post(base + DIAGNOSIS, json=batch, headers=AUTH) for base in bases]
+        assert all(response.status_code == 200 for response in responses), [(r.status_code, r.text) for r in responses]
+        results = [response.json() for response in responses]
+        assert results[-1].pop("pending_pages") == [7]
+        assert all(result == results[-1] for result in results), results
+        return results[-1]
+
     batch = {"pages":[{"page":7,"text":DISCUSSION + "\nSIMULAR_REINTENTO"}]}
     same([client.post(base + DIAGNOSIS, json=batch) for base in bases], 401)
-    rows = same([client.post(base + DIAGNOSIS, json=batch, headers=AUTH) for base in bases])
+    rows = checked(batch)
     assert len(rows["requirements"]) == 2 and rows["requirements"][0]["numeral"] == "2.1" and rows["incomplete"]
     assert rows["requirements"][1]["page"] is None
     upstream = [client.get(fixture + "/remaining-state").json()["model_calls"] for fixture in fixtures]
-    assert all(len(calls) == 2 and calls == upstream[0] for calls in upstream), upstream
+    assert all(len(calls) == 2 and calls[0] == calls[1] for calls in upstream), upstream
+    assert upstream[-1][0]["generationConfig"]["responseJsonSchema"]["required"] == ["pages"]
     order = {"pages":[{"page":2,"text":"texto"},{"page":1,"text":"otro"}]}
     same([client.post(base + DIAGNOSIS, json=order, headers=AUTH) for base in bases], 422)
     for invalid in ({"pages":[]}, {"pages":None}, {"pages":[{}, {"page":301,"text":""}, None, {"page":3.5,"text":17}]}):
         same([client.post(base + DIAGNOSIS, json=invalid, headers=AUTH) for base in bases], 422)
-    string_page = {"pages":[{"page":"7","text":DISCUSSION}]}
-    assert same([client.post(base + DIAGNOSIS, json=string_page, headers=AUTH) for base in bases]) == rows
-    print("Diagnosis verified, including verified citations and provider retry", flush=True)
+    assert checked({"pages":[{"page":"7","text":DISCUSSION}]}) == rows
+    print("Diagnosis verified, including literal spans, page coverage and provider retry", flush=True)
 
 
 def support(client, bases):

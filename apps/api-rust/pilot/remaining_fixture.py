@@ -92,6 +92,8 @@ async def gmail(request: Request):
     return {"id":"gmail-message-1"}
 
 
+@app.post("/v1beta/models/gemini-3.1-flash-lite:generateContent")
+@app.post("/v1beta/models/gemini-3.5-flash-lite:generateContent")
 @app.post("/v1beta/models/gemini-flash-lite-latest:generateContent")
 async def diagnose(request: Request):
     body = await request.json()
@@ -100,9 +102,16 @@ async def diagnose(request: Request):
     if "SIMULAR_REINTENTO" in pages and sum("SIMULAR_REINTENTO" in call["contents"][0]["parts"][0]["text"] for call in model_calls) == 1:
         raise HTTPException(503)
     import json
-    content = {"requirements":[{"page":7,"title":"Certificado", "numeral":"2.1", "quote":DISCUSSION},
-        {"page":7,"title":"Certificado duplicado", "numeral":"2.1", "quote":DISCUSSION},
-        {"page":7,"title":"Inventado", "quote":"Este fragmento no está en la página."}],"incomplete":False}
+    if body.get("generationConfig", {}).get("responseJsonSchema"):
+        content = {"pages": [{"page": 7, "incomplete": False, "requirements": [
+            {"title": "Certificado", "firstLine": 1, "lastLine": 1},
+            {"title": "Certificado duplicado", "firstLine": 1, "lastLine": 1},
+            {"title": "Inventado", "firstLine": 99, "lastLine": 99},
+        ]}]}
+    else:
+        content = {"requirements":[{"page":7,"title":"Certificado", "numeral":"2.1", "quote":DISCUSSION},
+            {"page":7,"title":"Certificado duplicado", "numeral":"2.1", "quote":DISCUSSION},
+            {"page":7,"title":"Inventado","quote":"Este fragmento no está en la página."}],"incomplete":False}
     return {"candidates":[{"content":{"parts":[{"text":json.dumps(content)}]}}]}
 
 

@@ -10,6 +10,7 @@ pub(crate) struct Gemini {
     endpoint: Option<Url>,
     rup_endpoint: Option<Url>,
     diagnosis_endpoint: Option<Url>,
+    diagnosis_fallback_endpoint: Option<Url>,
 }
 
 const LEGACY_MODEL: &str = "gemini-1.5-pro";
@@ -50,8 +51,12 @@ impl Gemini {
         };
         let endpoint = base.clone().and_then(|url| generate_content_url(url, &model));
         let rup_endpoint = base.clone().and_then(|url| generate_content_url(url, &rup_model));
-        let diagnosis_endpoint = base.and_then(|url| generate_content_url(url, "gemini-flash-lite-latest"));
-        Self { client: Client::for_provider().timeout(40.seconds()).connect_timeout(40.seconds()), key, model, endpoint, rup_endpoint, diagnosis_endpoint }
+        let diagnosis_endpoint = base.clone().and_then(|url| generate_content_url(url, "gemini-3.1-flash-lite"));
+        let diagnosis_fallback_endpoint = base.and_then(|url| generate_content_url(url, "gemini-3.5-flash-lite"));
+        Self {
+            client: Client::for_provider().timeout(40.seconds()).connect_timeout(40.seconds()),
+            key, model, endpoint, rup_endpoint, diagnosis_endpoint, diagnosis_fallback_endpoint,
+        }
     }
 
     pub(crate) fn model(&self) -> &str {
@@ -71,12 +76,50 @@ impl Gemini {
     }
 
     pub(crate) async fn diagnose(&self, instruction: &str, prompt: &str) -> Result<String, GenerateError> {
-        let response = self.post(self.diagnosis_endpoint.as_ref(), json!({
+        let payload = json!({
             "contents": [{"parts": [{"text": prompt}]}],
             "systemInstruction": {"parts": [{"text": instruction}]},
-            "generationConfig": {"temperature":0, "maxOutputTokens":8192, "responseMimeType":"application/json"},
-        }), 45).await?;
-        visible_content(response)
+            "generationConfig": {
+                "temperature": 0,
+                "maxOutputTokens": 8192,
+                "thinkingConfig": {"thinkingLevel": "minimal"},
+                "responseMimeType": "application/json",
+                "responseJsonSchema": {
+                    "type": "object",
+                    "required": ["pages"],
+                    "properties": {"pages": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["page", "incomplete", "requirements"],
+                            "properties": {
+                                "page": {"type": "integer"},
+                                "incomplete": {"type": "boolean"},
+                                "requirements": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["title", "firstLine", "lastLine"],
+                                        "properties": {
+                                            "title": {"type": "string"},
+                                            "firstLine": {"type": "integer"},
+                                            "lastLine": {"type": "integer"}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }}
+                }
+            }
+        });
+        let first = self.post(self.diagnosis_endpoint.as_ref(), payload.clone(), 18).await
+            .and_then(visible_content);
+        if matches!(first, Err(GenerateError::Connection | GenerateError::Status(404 | 502 | 503 | 504))) {
+            return self.post(self.diagnosis_fallback_endpoint.as_ref(), payload, 24).await
+                .and_then(visible_content);
+        }
+        first
     }
 
     pub(crate) async fn rup_json(&self, prompt: &str) -> Option<String> {
@@ -125,4 +168,40 @@ fn visible_content(response: Response) -> Result<String, GenerateError> {
 fn generate_content_url(mut url: Url, model: &str) -> Option<Url> {
     url.path_segments_mut().ok()?.clear().extend(["v1beta", "models", &format!("{model}:generateContent")]);
     Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::axum::{Json, Router, http::StatusCode, routing::post};
+
+    #[tokio::test]
+    async fn diagnosis_keeps_its_schema_when_gemini_fails_over() {
+        let router = Router::new()
+            .route("/primary", post(|Json(payload): Json<Value>| async move {
+                assert_eq!(payload.pointer("/generationConfig/responseMimeType").and_then(Value::as_str), Some("application/json"));
+                StatusCode::SERVICE_UNAVAILABLE
+            }))
+            .route("/fallback", post(|Json(payload): Json<Value>| async move {
+                assert_eq!(payload.pointer("/generationConfig/responseJsonSchema/properties/pages/type").and_then(Value::as_str), Some("array"));
+                assert_eq!(payload.pointer("/contents/0/parts/0/text").and_then(Value::as_str), Some("pliego de prueba"));
+                Json(json!({"candidates": [{"content": {"parts": [{"text": "{\"pages\":[]}"}]}}]}))
+            }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture = tokio::spawn(async move { laravel::axum::serve(listener, router).await.unwrap() });
+        let model = Gemini {
+            client: Client::for_provider().configure_transport(|transport| transport.no_proxy()),
+            key: Some("local-fixture".into()),
+            model: String::new(),
+            endpoint: None,
+            rup_endpoint: None,
+            diagnosis_endpoint: Url::parse(&format!("http://{address}/primary")).ok(),
+            diagnosis_fallback_endpoint: Url::parse(&format!("http://{address}/fallback")).ok(),
+        };
+        let app = laravel::Application::configure().create();
+        let outcome = app.scope(async || model.diagnose("instrucciones de prueba", "pliego de prueba").await).await;
+        fixture.abort();
+        assert_eq!(outcome.ok().as_deref(), Some("{\"pages\":[]}"));
+    }
 }
