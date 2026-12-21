@@ -30,9 +30,13 @@ const INSTRUCTIONS: &str = concat!(
     "Si allow_simulation es verdadero, evalúa los pasajes con simulation=true como una simulación y omite solo la falta de firma y el origen ficticio. Usa exclusivamente soportes reales o exclusivamente soportes ficticios para cada coincidencia. ",
     "Combina documentos cuando la evidencia lo requiera y la cláusula lo permita. Cita toda la evidencia decisiva. ",
     "Un título, nombre de archivo, palabra coincidente, formulario en blanco o declaración de intención no acredita un requisito. ",
-    "Omite requisitos ambiguos, contradichos, con una cláusula incompleta o que requieran una comprobación externa. ",
+    "Para cada requisito sin coincidencia devuelve un registro pending con su ID y el motivo. ",
+    "missing_document: falta el documento exigido. insufficient_evidence: hay pasajes relacionados pero no demuestran una condición. ",
+    "external_verification: hace falta una consulta o comprobación externa. incomplete_clause: falta parte de la cláusula. ",
+    "not_documentary: es una obligación de ejecución, trámite futuro o condición que no acredita un archivo de la bóveda. ",
+    "En pending incluye en clause_excerpt las palabras literales y continuas de la cláusula que describen lo que falta. Únicamente deja el texto vacío cuando no puedas aislar esas palabras. ",
     "Cada evidencia debe contener el ID de un pasaje asignado y una cita literal continua de ese pasaje, sin paráfrasis ni elipsis. ",
-    "No supongas hechos ni emitas una conclusión sobre la elegibilidad de la empresa. Si faltan pruebas, devuelve matches vacío."
+    "No supongas hechos ni emitas una conclusión sobre la elegibilidad de la empresa. Usa matches únicamente para los requisitos acreditados."
 );
 
 pub(crate) struct VaultDiagnosis {
@@ -81,8 +85,53 @@ struct VaultCitation {
     quote: String,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingReason {
+    MissingDocument,
+    InsufficientEvidence,
+    ExternalVerification,
+    IncompleteClause,
+    NotDocumentary,
+}
+
+#[derive(Deserialize, Serialize)]
+struct VaultPending {
+    requirement_id: u32,
+    reason: PendingReason,
+    clause_excerpt: String,
+}
+
+fn validated_pending(batch: &VaultBatch, proposed: &[Value], matches: &[VaultMatch]) -> Vec<VaultPending> {
+    let mut pending = HashMap::new();
+    let mut seen = HashSet::new();
+    for value in proposed {
+        let Ok(mut row) = VaultPending::deserialize(value) else { continue };
+        if matches.iter().any(|matched| matched.requirement_id == row.requirement_id) { continue; }
+        let Some(requirement) = batch.requirements.iter().find(|req| req.id == row.requirement_id) else { continue };
+        if !seen.insert(row.requirement_id) {
+            pending.remove(&row.requirement_id);
+            continue;
+        }
+        row.clause_excerpt = normalize_excerpt(&row.clause_excerpt);
+        if row.clause_excerpt.chars().count() > 420
+            || !normalize_excerpt(&requirement.quote).contains(&row.clause_excerpt) {
+            row.clause_excerpt.clear();
+        }
+        pending.insert(row.requirement_id, row);
+    }
+    pending.into_values().collect()
+}
+
 fn response_schema() -> Value {
-    json!({ "type": "object", "required": ["matches"], "properties": {
+    json!({ "type": "object", "required": ["matches", "pending"], "properties": {
+        "pending": { "type": "array", "items": {
+            "type": "object", "required": ["requirement_id", "reason", "clause_excerpt"], "properties": {
+                "requirement_id": { "type": "integer" },
+                "reason": { "type": "string", "enum": ["missing_document", "insufficient_evidence", "external_verification", "incomplete_clause", "not_documentary"] },
+                "clause_excerpt": { "type": "string" }
+            }
+        }},
         "matches": { "type": "array", "items": {
             "type": "object", "required": ["requirement_id", "evidence"], "properties": {
                 "requirement_id": { "type": "integer" },
@@ -212,26 +261,35 @@ impl VaultDiagnosis {
             }
         }
         let reservation = self.quota.enforce(Principal::Account(account.id)).await?;
-        let unavailable = || detail(StatusCode::SERVICE_UNAVAILABLE, "La verificación con Gemini no está disponible en este momento.");
         let bogota = jiff::tz::TimeZone::get("America/Bogota").unwrap_or(jiff::tz::TimeZone::UTC);
         let date = jiff::Timestamp::now().to_zoned_datetime(bogota).date().to_string();
         let prompt = json!({"checked_on": date, "allow_simulation": account.test_plan_available, "review": batch}).to_string();
-        let model_output = self.services.gemini.verify_vault(INSTRUCTIONS, &prompt, response_schema()).await.map_err(|error| {
-            match error {
-                GenerateError::Status(429) => detail(StatusCode::TOO_MANY_REQUESTS, "Gemini alcanzó el límite de revisión de bóveda."),
-                GenerateError::MissingKey => {
-                    eprintln!("Vault Gemini: a distinct secondary credential is required");
-                    unavailable()
+        let mut matches = Vec::new();
+        let mut pending = Vec::new();
+        let provider_status = match self.services.gemini.verify_vault(INSTRUCTIONS, &prompt, response_schema()).await {
+            Ok(output) => match serde_json::from_str::<Value>(&output).ok().and_then(|parsed| {
+                let matches = validate_matches(&batch, parsed.get("matches")?.as_array()?, account.test_plan_available);
+                let pending = validated_pending(&batch, parsed.get("pending")?.as_array()?, &matches);
+                Some((matches, pending))
+            }) {
+                Some((verified, reasons)) => {
+                    matches = verified;
+                    pending = reasons;
+                    None
                 }
-                error => {
-                    eprintln!("Vault Gemini: {error}");
-                    unavailable()
-                }
+                None => Some("unavailable"),
+            },
+            Err(GenerateError::Status(429)) => Some("rate_limited"),
+            Err(GenerateError::MissingKey) => {
+                eprintln!("Vault Gemini: a distinct secondary credential is required");
+                Some("unavailable")
             }
-        })?;
-        let parsed: Value = serde_json::from_str(&model_output).map_err(|_| unavailable())?;
-        let matches = parsed.get("matches").and_then(Value::as_array).ok_or_else(unavailable)?;
-        let mut response = Json(json!({"matches": validate_matches(&batch, matches, account.test_plan_available)})).into_response();
+            Err(error) => {
+                eprintln!("Vault Gemini: {error}");
+                Some("unavailable")
+            }
+        };
+        let mut response = Json(json!({"matches": matches, "pending": pending, "provider_status": provider_status})).into_response();
         response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         self.quota.write_headers(response.headers_mut(), &reservation);
         Ok(response)
@@ -276,6 +334,23 @@ mod tests {
         assert!(validate_matches(&batch, &[fabricated], false).is_empty());
         assert!(validate_matches(&batch, &[complete.clone(), complete], false).is_empty());
     }
+    #[test]
+    fn pending_reasons_keep_only_literal_excerpts_from_the_assigned_requirement() {
+        let batch: VaultBatch = serde_json::from_value(json!({
+            "company_name": "Empresa de prueba", "company_nit": "900.123.456-7",
+            "requirements": [{"id": 7, "title": "Garantía", "quote": "Presentar la garantía de seriedad vigente.", "passages": [2]}],
+            "passages": [{"id": 2, "document": 1, "text": "Constancia de propuesta recibida."}]
+        })).unwrap();
+        let valid = json!({"requirement_id": 7, "reason": "missing_document", "clause_excerpt": "garantía de seriedad"});
+        let unassigned = json!({"requirement_id": 8, "reason": "external_verification", "clause_excerpt": ""});
+        let fabricated = json!({"requirement_id": 7, "reason": "missing_document", "clause_excerpt": "Póliza por dos años"});
+        let accepted = validated_pending(&batch, &[valid.clone(), unassigned], &[]);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].clause_excerpt, "garantía de seriedad");
+        assert!(validated_pending(&batch, &[fabricated], &[])[0].clause_excerpt.is_empty());
+        assert!(validated_pending(&batch, &[valid.clone(), valid], &[]).is_empty());
+    }
+
     #[test]
     fn simulated_experience_requires_two_distinct_contracts_for_the_threshold() {
         let passage = |id: u32, contract: &str, value: &str| json!({

@@ -30,9 +30,29 @@ export function vaultReviewCandidates(requirements: CitedRequirement[], rupExemp
     return [{ id, title, quote }];
   });
   // Evaluate clauses for the bidder's qualifying contracts before ancillary clauses.
-  const priority = (row: VaultReviewRequirement) =>
-    Number(/\bexperiencia\b/.test(normalizeProcurementText(row.title)) && /\bsumatoria\b/.test(normalizeProcurementText(row.quote)));
-  return candidates.sort((left, right) => priority(right) - priority(left));
+  return candidates.sort((left, right) => Number(isCumulativeExperience(right)) - Number(isCumulativeExperience(left)));
+}
+
+function isCumulativeExperience(row: VaultReviewRequirement) {
+  return /\bexperiencia\b/.test(normalizeProcurementText(row.title)) && /\bsumatoria\b/i.test(row.quote)
+    && /presupuesto oficial/i.test(row.quote);
+}
+
+export const pendingVaultMessages = {
+  missing_document: 'Falta el documento que pide el pliego.',
+  insufficient_evidence: 'Los soportes revisados no acreditan toda la condición.',
+  external_verification: 'Hace falta una comprobación fuera de la bóveda.',
+  incomplete_clause: 'Falta confirmar el texto completo de la cláusula.',
+  not_documentary: 'La cláusula requiere una gestión o condición que no se acredita con un archivo de la bóveda.',
+  no_candidate: 'No se encontraron pasajes de la bóveda relacionados con el requisito.',
+  unconfirmed: 'La revisión no confirmó evidencia suficiente ni identificó un faltante concreto.',
+  rate_limited: 'La revisión de este requisito quedó pendiente por el límite de Gemini.',
+  unavailable: 'La revisión de este requisito quedó pendiente porque Gemini no respondió.',
+} as const;
+
+export interface VaultPending {
+  reason: keyof typeof pendingVaultMessages;
+  excerpt?: string;
 }
 
 export interface VaultCitation {
@@ -138,7 +158,8 @@ export async function readVaultForDiagnosis(documents: VaultDocument[], companyN
 }
 
 function tokens(text: string): Set<string> {
-  return new Set(normalizeProcurementText(text).split(' ').filter(word => word.length >= 3 && !STOP_WORDS.has(word)));
+  const words = normalizeProcurementText(text).split(' ').filter(word => word.length >= 3 && !STOP_WORDS.has(word));
+  return new Set(words.map(word => word.replace(/([aeiou])s$/, '$1')));
 }
 
 function passagesOf(documents: ReadDocument[], companyNit: string, companyName: string): Passage[] {
@@ -184,25 +205,30 @@ export function buildVaultReviewBatches(requirements: VaultReviewRequirement[], 
     const wanted = tokens(`${title} ${quote}`);
     const relevantDocs = new Set(relatedVaultSupports(`${title} ${quote}`, vaultDocs).map(doc => docIndex.get(doc.id)));
     const ranked = passages.map(passage => {
-      let score = relevantDocs.has(passage.document) ? 2 : 0;
+      const recognized = relevantDocs.has(passage.document);
+      let hits = 0;
+      let score = recognized ? 5 : 0;
       for (const word of wanted) {
-        if (passage.words.has(word)) score += Math.log1p(passages.length / (docFrequency.get(word) ?? 1));
+        if (passage.words.has(word)) {
+          hits++;
+          score += Math.log1p(passages.length / (docFrequency.get(word) ?? 1));
+        }
       }
-      return { passage, score };
-    }).sort((left, right) => right.score - left.score);
+      return { passage, score, relevant: recognized || hits >= 2 };
+    }).filter(candidate => candidate.relevant).sort((left, right) => right.score - left.score);
 
     const chosen = new Map<number, Passage>();
     const perDocument = new Map<number, number>();
     // Reserve room for evidence from several documents, such as a set of contracts.
-    for (const { passage, score } of ranked) {
-      if (!score || perDocument.has(passage.document)) continue;
+    for (const { passage } of ranked) {
+      if (perDocument.has(passage.document)) continue;
       chosen.set(passage.id, passage);
       perDocument.set(passage.document, 1);
       if (chosen.size === 4) break;
     }
     for (const { passage } of ranked) {
       const count = perDocument.get(passage.document) ?? 0;
-      if (count >= 3 || chosen.has(passage.id)) continue;
+      if (!count || count >= 3 || chosen.has(passage.id)) continue;
       chosen.set(passage.id, passage);
       perDocument.set(passage.document, count + 1);
       if (chosen.size === 6) break;
@@ -215,12 +241,16 @@ export function buildVaultReviewBatches(requirements: VaultReviewRequirement[], 
     return { requirement: { ...requirement, passages: [...chosen.keys()] }, passages: [...chosen.values()] };
   });
 
+  const prioritized = selections.filter(row => isCumulativeExperience(row.requirement));
+  const ordinary = selections.filter(row => !isCumulativeExperience(row.requirement));
   const batches: Batch[] = [];
-  for (let index = 0; index < selections.length; index += REQUIREMENTS_PER_BATCH) {
-    const selected = selections.slice(index, index + REQUIREMENTS_PER_BATCH).filter(row => row.passages.length);
-    if (!selected.length) continue;
-    const unique = new Map(selected.flatMap(row => row.passages.map(passage => [passage.id, passage] as const)));
-    batches.push({ requirements: selected.map(row => row.requirement), passages: [...unique.values()] });
+  for (const group of [prioritized, ordinary]) {
+    const available = group.filter(row => row.passages.length);
+    for (let index = 0; index < available.length; index += REQUIREMENTS_PER_BATCH) {
+      const selected = available.slice(index, index + REQUIREMENTS_PER_BATCH);
+      const unique = new Map(selected.flatMap(row => row.passages.map(passage => [passage.id, passage] as const)));
+      batches.push({ requirements: selected.map(row => row.requirement), passages: [...unique.values()] });
+    }
   }
   return batches;
 }
@@ -257,56 +287,75 @@ export function verifiedVaultCitations(raw: unknown, batch: Batch, documents: Re
   return results;
 }
 
-class VaultBatchUnavailable extends Error {}
+function pendingVaultReview(raw: unknown, batch: Batch, matches: Map<number, VaultCitation[]>): Map<number, VaultPending> {
+  const output = raw as { pending?: unknown; provider_status?: unknown };
+  const results = new Map<number, VaultPending>();
+  const entries = Array.isArray(output.pending) ? output.pending : [];
+  const allowedReasons = new Set(['missing_document', 'insufficient_evidence', 'external_verification', 'incomplete_clause', 'not_documentary']);
+  const defaultReason = output.provider_status === 'rate_limited' || output.provider_status === 'unavailable'
+    ? output.provider_status : 'unconfirmed';
+  for (const requirement of batch.requirements) {
+    if (matches.has(requirement.id)) continue;
+    const candidates = entries.filter(row => row?.requirement_id === requirement.id);
+    const candidate = candidates.length === 1 ? candidates[0] : undefined;
+    if (!candidate || !allowedReasons.has(candidate.reason)) {
+      results.set(requirement.id, { reason: defaultReason });
+      continue;
+    }
+    const quote = requirement.quote.normalize('NFC').replace(/\s+/g, ' ').trim();
+    const excerpt = typeof candidate.clause_excerpt === 'string'
+      ? candidate.clause_excerpt.normalize('NFC').replace(/\s+/g, ' ').trim() : '';
+    results.set(requirement.id, { reason: candidate.reason, excerpt: excerpt && excerpt !== quote && quote.includes(excerpt) ? excerpt : undefined });
+  }
+  return results;
+}
 
 export async function reviewVaultRequirements(
   requirements: VaultReviewRequirement[], documents: ReadDocument[], company: { nit: string; name: string }, signal: AbortSignal,
-  onBatch: (matches: Map<number, VaultCitation[]>, processed: number) => void,
+  onBatch: (matches: Map<number, VaultCitation[]>, processed: number, pending: Map<number, VaultPending>) => void,
   context: { closingDate?: string; budgetCop?: number } = {},
 ) {
   if (!requirements.length || !documents.length) return;
   const batches = buildVaultReviewBatches(requirements, documents, company);
+  const submitted = new Set(batches.flatMap(batch => batch.requirements.map(row => row.id)));
+  const withoutCandidates = new Map<number, VaultPending>(requirements.filter(row => !submitted.has(row.id))
+    .map(row => [row.id, { reason: 'no_candidate' }]));
+  let processed = withoutCandidates.size;
+  if (withoutCandidates.size) onBatch(new Map(), processed, withoutCandidates);
+  if (!batches.length) return;
   const { apiAuthorization } = await import('./supabase');
   const headers = { 'Content-Type': 'application/json', ...await apiAuthorization() };
   const closingDay = context.closingDate?.match(/^\d{4}-\d{2}-\d{2}(?=T|\s|$)/)?.[0];
-  const budget = Number.isSafeInteger(context.budgetCop) && context.budgetCop! > 0 ? context.budgetCop : undefined;
-  let processed = 0;
+  const budget = context.budgetCop && Number.isSafeInteger(context.budgetCop) && context.budgetCop > 0 ? context.budgetCop : undefined;
 
-  async function reviewBatch(batch: Batch) {
+  for (const [index, batch] of batches.entries()) {
     signal.throwIfAborted();
     const body = JSON.stringify({ company_nit: company.nit, company_name: company.name, closing_date: closingDay, budget_cop: budget,
       requirements: batch.requirements, passages: batch.passages.map(({ id, document, text, simulation }) => ({ id, document, text, simulation })) });
-    const request = () => fetch(`${API_BASE_URL}/api/v1/secop/tender-diagnosis/vault`, {
+    const response = await fetch(API_BASE_URL + '/api/v1/secop/tender-diagnosis/vault', {
       method: 'POST', headers, body, signal: AbortSignal.any([signal, AbortSignal.timeout(48_000)]),
-    }).catch(() => {
-      signal.throwIfAborted();
-      return undefined;
-    });
-    let response = await request();
-    if (!response || [502, 503, 504].includes(response.status)) {
-      await new Promise(resolve => setTimeout(resolve, 1_000));
-      signal.throwIfAborted();
-      response = await request();
+    }).catch(() => undefined);
+    signal.throwIfAborted();
+    if (response?.status === 401 || response?.status === 403) throw new Error('Inicia sesión nuevamente para verificar la bóveda.');
+    if (response && !response.ok && response.status !== 429 && response.status < 500) {
+      throw new Error('La revisión de la bóveda recibió una solicitud inválida.');
     }
-    if (!response) throw new Error('No pudimos conectar con el servicio de verificación de la bóveda.');
-    if (response.status === 401 || response.status === 403) throw new Error('Inicia sesión nuevamente para verificar la bóveda.');
-    if (response.status === 429) throw new Error('Se alcanzó el límite de verificación. Intenta en un minuto.');
-    if (!response.ok) throw new VaultBatchUnavailable('Parte de la revisión de la bóveda con Gemini quedó pendiente.');
-    const matches = verifiedVaultCitations(await response.json(), batch, documents);
+    const raw = response?.ok ? await response.json() : { matches: [], provider_status: response?.status === 429 ? 'rate_limited' : 'unavailable' };
+    const matches = verifiedVaultCitations(raw, batch, documents);
+    const pending = pendingVaultReview(raw, batch, matches);
     signal.throwIfAborted();
     processed += batch.requirements.length;
-    onBatch(matches, processed);
-  }
-
-  let partialFailure: unknown;
-  for (let index = 0; index < batches.length; index += 2) {
-    const settled = await Promise.allSettled(batches.slice(index, index + 2).map(reviewBatch));
-    const failed = settled.find(result => result.status === 'rejected');
-    signal.throwIfAborted();
-    if (failed) {
-      if (!(failed.reason instanceof VaultBatchUnavailable)) throw failed.reason;
-      partialFailure ??= failed.reason;
+    if (raw.provider_status === 'rate_limited' || raw.provider_status === 'unavailable') {
+      const remaining = batches.slice(index + 1).flatMap(next => next.requirements);
+      for (const row of remaining) pending.set(row.id, { reason: raw.provider_status });
+      onBatch(matches, processed, pending);
+      if (pending.size) {
+        throw new Error(raw.provider_status === 'rate_limited'
+          ? 'Gemini alcanzó su límite de revisión. Los resultados verificados siguen disponibles.'
+          : 'Gemini no respondió. Los resultados verificados siguen disponibles.');
+      }
+      return;
     }
+    onBatch(matches, processed, pending);
   }
-  if (partialFailure) throw partialFailure;
 }

@@ -6,7 +6,7 @@ import {
   analyzeDiagnosisDocument, fetchOfficialTenderPdf, mentionsProcessReference, verifyCompanySupport,
   type CitedRequirement,
 } from '../services/tenderDiagnosis';
-import { readVaultForDiagnosis, readVaultSupport, requiresRupReview, reviewVaultRequirements, vaultReviewCandidates, type VaultCitation } from '../services/vaultDiagnosis';
+import { pendingVaultMessages, readVaultForDiagnosis, readVaultSupport, requiresRupReview, reviewVaultRequirements, vaultReviewCandidates, type VaultCitation, type VaultPending } from '../services/vaultDiagnosis';
 
 interface Props {
   companyNit: string;
@@ -61,7 +61,9 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
     documents: VaultDocument[];
     requirements: DiagnosedRequirement[];
     evidence: Map<number, VaultCitation[]>;
+    pending: Map<number, VaultPending>;
   } | null>(null);
+  const lastVaultReview = useRef<typeof vaultReview>(null);
   const [vaultProgress, setVaultProgress] = useState('');
   const [vaultError, setVaultError] = useState('');
   const [vaultRetry, setVaultRetry] = useState(0);
@@ -87,9 +89,17 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
 
     const controller = new AbortController();
     const { signal } = controller;
-    const evidence = new Map<number, VaultCitation[]>();
+    const previous = lastVaultReview.current;
+    const evidence = new Map<number, VaultCitation[]>(
+      previous?.documents === supports && previous.requirements === requirements ? previous.evidence : undefined,
+    );
+    const pending = new Map<number, VaultPending>();
     const { readable } = vaultFiles.result;
-    const publish = () => setVaultReview({ documents: supports, requirements, evidence: new Map(evidence) });
+    const publish = () => {
+      const review = { documents: supports, requirements, evidence: new Map(evidence), pending: new Map(pending) };
+      lastVaultReview.current = review;
+      setVaultReview(review);
+    };
     const originals = readable.filter(doc => doc.pdf && !doc.simulation);
     for (const candidate of candidates) {
       const verified = verifyCompanySupport(requirements[candidate.id], originals, companyNit);
@@ -100,8 +110,9 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
     setVaultProgress('Gemini está verificando los soportes de la bóveda…');
     void reviewVaultRequirements(candidates.filter(candidate => !evidence.has(candidate.id)), readable, {
       nit: companyNit, name: companyName,
-    }, signal, matches => {
+    }, signal, (matches, _processed, reasons) => {
       for (const [id, citations] of matches) evidence.set(id, citations);
+      for (const [id, reason] of reasons) pending.set(id, reason);
       publish();
     }, { closingDate, budgetCop }).catch(failure => {
       if (!signal.aborted) setVaultError(failure instanceof Error ? failure.message : 'No pudimos verificar la bóveda.');
@@ -305,8 +316,20 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
         <ul className="space-y-3">
           {requirements.map((row, index) => {
             const rupToReview = requiresRupReview(row, rupExempt);
-            const evidence = vaultReview?.documents === supports && vaultReview.requirements === requirements
-              ? vaultReview.evidence.get(index) : undefined;
+            const result = vaultReview?.documents === supports && vaultReview.requirements === requirements
+              ? vaultReview : undefined;
+            const evidence = result?.evidence.get(index);
+            const pending = result?.pending.get(index);
+            const explanation = rupToReview ? 'Falta confirmar si el RUP aplica en esta modalidad.'
+              : !row.page || !row.numeral || !row.quote || row.verification_note ? 'Falta verificar la cita o el numeral del pliego.'
+              : sources.length !== 1 ? 'Falta conciliar el pliego y sus adendas.'
+              : notes.some(note => note.includes('La referencia no aparece')) ? 'Falta confirmar que el pliego corresponda al proceso.'
+              : pending ? pendingVaultMessages[pending.reason]
+              : !supports.length ? 'La bóveda no tiene archivos disponibles y vigentes para verificar el requisito.'
+              : vaultError ? 'La revisión de este requisito quedó interrumpida.'
+              : vaultFiles?.documents === supports && !vaultFiles.result.readable.length
+                ? 'Falta una versión con texto legible de los archivos de la bóveda.'
+              : 'LicitIA está revisando los archivos de la bóveda.';
             const simulated = evidence?.some(citation => citation.simulation);
             return <li key={index} className="space-y-2.5 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -321,7 +344,9 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
                 <blockquote className="break-words border-l-2 border-blue-200 pl-3 text-sm text-slate-600 dark:border-blue-700 dark:text-slate-300">{row.quote}</blockquote>
               </div> : <p className="text-sm text-slate-600 dark:text-slate-300">{row.source.name} · Cita por verificar</p>}
               {row.verification_note && <p className="text-xs text-slate-600 dark:text-slate-300">{row.verification_note}</p>}
-              {rupToReview && <p className="text-xs text-slate-600 dark:text-slate-300">Verifica si la referencia al RUP aplica en esta modalidad.</p>}
+              {!evidence && <p className="text-sm text-slate-600 dark:text-slate-300">
+                {explanation}{pending?.excerpt && <> Revisa esta condición del pliego: <q>{pending.excerpt}</q>.</>}
+              </p>}
               {evidence && <div className="space-y-2 rounded-lg bg-emerald-50 p-2.5 text-sm text-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
                 <p className="flex items-center gap-1.5 font-semibold"><ShieldCheck className="h-4 w-4" /> Soportes vinculados automáticamente</p>
                 {simulated && <p>Documentos ficticios de la cuenta de prueba. Sin validez para presentar ofertas.</p>}

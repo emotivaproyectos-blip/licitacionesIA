@@ -58,18 +58,22 @@ test('the authenticated review sends excerpts and returns evidence only for veri
     assert.equal(new Headers(options.headers).get('authorization'), 'Bearer vault-fixture');
     assert.doesNotMatch(String(options.body), /fileDataUrl|filename|base64/);
     const body = JSON.parse(String(options.body));
+    assert.deepEqual(body.requirements.map((row: { id: number }) => row.id), [7]);
     assert.equal(body.closing_date, '2026-12-23');
     return Response.json({ matches: [{ requirement_id: 7, evidence: [{ passage_id: body.passages[0].id, quote: paragraphs(0) }] }] });
   });
   const progress: number[] = [];
   const verified: number[] = [];
+  const missing: string[] = [];
   const pending = { id: 8, title: 'Garantía', quote: 'Presentar una garantía de seriedad vigente.' };
-  await reviewVaultRequirements([requirement, pending], documents, company, new AbortController().signal, (matches, processed) => {
+  await reviewVaultRequirements([requirement, pending], documents, company, new AbortController().signal, (matches, processed, reasons) => {
     verified.push(...matches.keys());
+    missing.push(...Array.from(reasons.values(), row => row.reason));
     progress.push(processed);
   }, { closingDate: '2026-12-23T17:00:00' });
   assert.equal(request.mock.callCount(), 1);
-  assert.deepEqual(progress, [2]);
+  assert.deepEqual(progress, [1, 2]);
+  assert.deepEqual(missing, ["no_candidate"]);
   assert.deepEqual(verified, [7]);
 });
 
@@ -93,6 +97,29 @@ test('the review includes citations grounded across multiple lines and prioritiz
     full_line: false, quote: 'Presentar contratos terminados cuya sumatoria sea igual al presupuesto oficial.' };
   const ungrounded = { ...experience, numeral: null, verification_note: 'Comprueba el numeral.' };
   assert.deepEqual(vaultReviewCandidates([first, experience, ungrounded], false).map(row => row.id), [1, 0]);
+});
+
+test('a provider limit keeps verified evidence and marks unprocessed requirements without retrying', async context => {
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'vault-fixture', user: { is_anonymous: false } } }, error: null,
+  }));
+  const rows = Array.from({ length: 10 }, (_, index) => ({ ...requirement, id: 7 + index }));
+  const fetchMock = context.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    const body = JSON.parse(String(options.body));
+    return Response.json({ provider_status: 'rate_limited', matches: [
+      { requirement_id: 7, evidence: [{ passage_id: body.passages[0].id, quote: paragraphs(0) }] },
+    ], pending: [{ requirement_id: 8, reason: 'insufficient_evidence', clause_excerpt: 'contratos de suministro' }] });
+  });
+  const verified: number[] = [];
+  const pending = new Map();
+  await assert.rejects(reviewVaultRequirements(rows, documents, company, new AbortController().signal, (matches, _processed, reasons) => {
+    verified.push(...matches.keys());
+    for (const [id, reason] of reasons) pending.set(id, reason);
+  }), /alcanzó su límite/);
+  assert.equal(fetchMock.mock.callCount(), 1);
+  assert.deepEqual(verified, [7]);
+  assert.deepEqual(pending.get(8), { reason: 'insufficient_evidence', excerpt: 'contratos de suministro' });
+  assert.equal(pending.get(16)?.reason, 'rate_limited');
 });
 
 function paragraphs(index: number) {
