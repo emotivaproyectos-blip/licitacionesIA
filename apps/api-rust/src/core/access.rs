@@ -5,9 +5,27 @@ use laravel::{
     http::client::{Client, PendingRequest},
     time::ToSpan,
 };
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use url::Url;
 use uuid::Uuid;
+
+const TEST_ACCOUNT_EMAIL: &str = "emotivaproyectos@gmail.com";
+const TEST_PLAN_METADATA: &str = "licitia_test_plan";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TestPlan {
+    Free,
+    Pyme,
+    Enterprise,
+}
+
+pub(crate) struct AuthenticatedAccount {
+    pub(crate) id: Uuid,
+    pub(crate) test_plan_available: bool,
+    pub(crate) test_plan: Option<TestPlan>,
+}
 
 pub(crate) struct AccountAccess {
     client: Client,
@@ -35,6 +53,10 @@ impl AccountAccess {
     }
 
     pub(crate) async fn require_account(&self, bearer: Option<&str>) -> Result<Uuid, Response> {
+        Ok(self.require_authenticated_account(bearer).await?.id)
+    }
+
+    pub(crate) async fn require_authenticated_account(&self, bearer: Option<&str>) -> Result<AuthenticatedAccount, Response> {
         let Some(token) = bearer.map(str::trim).filter(|token| !token.is_empty() && token.len() <= 16_384) else {
             return Err(unauthorized("Inicia sesión para continuar."));
         };
@@ -56,23 +78,56 @@ impl AccountAccess {
         if !registered || user.get("role").and_then(Value::as_str) != Some("authenticated") {
             return Err(detail(StatusCode::FORBIDDEN, "Se requiere una cuenta autenticada."));
         }
-        user.get("id").and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).ok_or_else(session_unavailable)
+        let id = user.get("id").and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(session_unavailable)?;
+        let test_plan_available = can_select_test_plan(user);
+        let test_plan = if test_plan_available {
+            user.get("app_metadata").and_then(|metadata| metadata.get(TEST_PLAN_METADATA))
+                .and_then(|value| TestPlan::deserialize(value).ok())
+        } else {
+            None
+        };
+        Ok(AuthenticatedAccount { id, test_plan_available, test_plan })
     }
 
-    pub(crate) async fn has_paid_plan(&self, account: Uuid) -> bool {
-        self.lookup_paid_plan(account).await.unwrap_or(false)
+    pub(crate) async fn set_test_plan(&self, account: &AuthenticatedAccount, plan: TestPlan) -> Result<(), Response> {
+        if !account.test_plan_available {
+            return Err(detail(StatusCode::FORBIDDEN, "Esta cuenta no tiene acceso a los planes de prueba."));
+        }
+        let unavailable = || detail(StatusCode::SERVICE_UNAVAILABLE, "No se pudo guardar el plan de prueba.");
+        let base = self.base_url.as_ref().ok_or_else(unavailable)?;
+        let key = self.service_key.as_deref().ok_or_else(unavailable)?;
+        let url = base.join(&format!("auth/v1/admin/users/{}", account.id)).map_err(|_| unavailable())?;
+        self.client.put(url.to_string())
+            .header("apikey", key)
+            .header("Authorization", format!("Bearer {key}"))
+            .accept_json()
+            .json(json!({ "app_metadata": { (TEST_PLAN_METADATA): plan } }))
+            .await.and_then(|response| response.ensure_successful()).map_err(|_| unavailable())?;
+        Ok(())
+    }
+
+    pub(crate) async fn has_paid_plan(&self, account: &AuthenticatedAccount) -> bool {
+        self.effective_paid_plan(account).await.unwrap_or(false)
     }
 
     pub(crate) async fn require_paid_account(&self, bearer: Option<&str>) -> Result<Uuid, Response> {
-        let account = self.require_account(bearer).await?;
-        if self.service_key.is_none() {
+        let account = self.require_authenticated_account(bearer).await?;
+        if account.test_plan.is_none() && self.service_key.is_none() {
             return Err(detail(StatusCode::SERVICE_UNAVAILABLE, "El plan de la cuenta está temporalmente indisponible."));
         }
-        match self.lookup_paid_plan(account).await {
-            Some(true) => Ok(account),
+        match self.effective_paid_plan(&account).await {
+            Some(true) => Ok(account.id),
             Some(false) => Err(detail(StatusCode::FORBIDDEN, "Esta función requiere un plan Pyme o Enterprise activo.")),
             None => Err(detail(StatusCode::SERVICE_UNAVAILABLE, "No se pudo verificar el plan de la cuenta.")),
         }
+    }
+
+    async fn effective_paid_plan(&self, account: &AuthenticatedAccount) -> Option<bool> {
+        if let Some(plan) = account.test_plan {
+            return Some(matches!(plan, TestPlan::Pyme | TestPlan::Enterprise));
+        }
+        self.lookup_paid_plan(account.id).await
     }
 
     async fn lookup_paid_plan(&self, account: Uuid) -> Option<bool> {
@@ -109,6 +164,11 @@ impl AccountAccess {
         Some(self.client.get(url.to_string()).accept_json()
             .header("apikey", key).header("Authorization", format!("Bearer {key}")))
     }
+}
+
+fn can_select_test_plan(user: &Map<String, Value>) -> bool {
+    user.get("email").and_then(Value::as_str).is_some_and(|email| email.eq_ignore_ascii_case(TEST_ACCOUNT_EMAIL))
+        && user.get("email_confirmed_at").and_then(Value::as_str).is_some_and(|value| value.parse::<Timestamp>().is_ok())
 }
 
 fn session_unavailable() -> Response {

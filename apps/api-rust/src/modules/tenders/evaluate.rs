@@ -38,12 +38,12 @@ impl Evaluation {
         let bearer = request.bearer_token().map(str::to_owned);
         let body = read_body(request, BODY_LIMIT).await?;
         self.ip_quota.enforce(Principal::Ip(ip)).await?;
-        let account = self.services.access.require_account(bearer.as_deref()).await?;
+        let account = self.services.access.require_authenticated_account(bearer.as_deref()).await?;
         validate_body(body)?;
-        let reservation = self.services.quota.enforce(Principal::Account(account)).await?;
+        let reservation = self.services.quota.enforce(Principal::Account(account.id)).await?;
 
         let mut result = EvaluationResult::reference_profile();
-        if self.services.access.has_paid_plan(account).await {
+        if self.services.access.has_paid_plan(&account).await {
             let instruction = "Eres un asistente de análisis de contratación pública. Responde en español.";
             let prompt = format!(
                 "Redacta un resumen breve, claro y prudente para una empresa colombiana \

@@ -9,7 +9,7 @@ use subtle::ConstantTimeEq;
 use url::Url;
 use uuid::Uuid;
 
-use crate::core::{access::AccountAccess, postgrest::{Postgrest, sha256_hex}, query::query_errors, request_body::{body_object, detail, integer_field, read_body}};
+use crate::core::{access::{AccountAccess, TestPlan}, postgrest::{Postgrest, sha256_hex}, query::query_errors, request_body::{body_object, detail, integer_field, read_body}};
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Subscription {
@@ -294,6 +294,24 @@ impl Payments {
         Ok(result)
     }
 
+    async fn test_plan(&self, request: Request) -> Result<Value, Response> {
+        let account = self.access.require_authenticated_account(request.bearer_token()).await?;
+        Ok(json!({ "available": account.test_plan_available, "plan_id": account.test_plan }))
+    }
+
+    async fn select_test_plan(&self, request: Request) -> Result<Value, Response> {
+        let account = self.access.require_authenticated_account(request.bearer_token()).await?;
+        if !account.test_plan_available {
+            return Err(detail(StatusCode::FORBIDDEN, "Esta cuenta no tiene acceso a los planes de prueba."));
+        }
+        let body = body_object(read_body(request, 1024).await?)?;
+        let plan = body.get("plan_id").and_then(|value| TestPlan::deserialize(value).ok()).ok_or_else(||
+            detail(StatusCode::BAD_REQUEST, "Selecciona un plan de prueba válido."))?;
+        if account.test_plan != Some(plan) {
+            self.access.set_test_plan(&account, plan).await?;
+        }
+        Ok(json!({ "available": true, "plan_id": plan }))
+    }
 }
 
 fn iso(time: Timestamp) -> String { time.strftime("%Y-%m-%dT%H:%M:%S%.6f+00:00").to_string() }
@@ -358,6 +376,12 @@ fn respond(result: Result<Value, Response>) -> Response {
     result.map(|value| Json(value).into_response()).unwrap_or_else(|response| response)
 }
 
+fn private_response(result: Result<Value, Response>) -> Response {
+    let mut response = respond(result);
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
+}
+
 pub(crate) fn routes(router: &mut Router, state: Arc<Payments>) {
     let config = state.clone();
     router.get("/payments/wompi/config", move || {
@@ -378,11 +402,16 @@ pub(crate) fn routes(router: &mut Router, state: Arc<Payments>) {
     let subscription = state.clone();
     router.get("/payments/subscription/{organization_id}", move |Path(organization): Path<String>, request: RawRequest| {
         let state = subscription.clone();
-        async move {
-            let mut response = respond(state.subscription(organization, Request::from_http(request)).await);
-            response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-            response
-        }
+        async move { private_response(state.subscription(organization, Request::from_http(request)).await) }
+    });
+    let test_plan = state.clone();
+    router.get("/payments/test-plan", move |request: RawRequest| {
+        let state = test_plan.clone();
+        async move { private_response(state.test_plan(Request::from_http(request)).await) }
+    });
+    router.post("/payments/test-plan", move |request: RawRequest| {
+        let state = state.clone();
+        async move { private_response(state.select_test_plan(Request::from_http(request)).await) }
     });
     router.post("/payments/wompi/test-simulate-approval", || async {
         detail(StatusCode::GONE, "La activación requiere una transacción confirmada por Wompi.")

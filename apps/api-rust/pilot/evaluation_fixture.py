@@ -13,16 +13,18 @@ SERVICE_KEY = "fixture-service-key"
 GEMINI_KEY = "fixture-gemini-key"
 GEMINI_MODEL = "fixture-model"
 GEMINI_SUMMARY = "Resumen de pago verificado por el piloto."
+TEST_PLAN_EMAIL = "emotivaproyectos@gmail.com"
 ORGANIZATION = str(UUID(int=101))
 ACCOUNTS = {token: str(UUID(int=index)) for index, token in enumerate((
     "free", "paid", "plan-unavailable", "unsubscribed", "anonymous", "wrong-role", "quota",
-    "pyme", "chat-quota", "rup-quota", "rup-upload-slots",
+    "pyme", "chat-quota", "rup-quota", "rup-upload-slots", "plan-test", "plan-unconfirmed", "plan-unrelated",
 ), 1)}
 ACCOUNTS["quota-refreshed"] = ACCOUNTS["quota"]
 ACCOUNTS["chat-quota-refreshed"] = ACCOUNTS["chat-quota"]
 ACCOUNTS["rup-quota-refreshed"] = ACCOUNTS["rup-quota"]
 app = FastAPI()
 generations = []
+test_plan_metadata = {"provider": "email"}
 
 
 @app.get("/health")
@@ -40,8 +42,28 @@ def auth(request: Request):
         return {"id": "invalid", "role": "authenticated"}
     if token not in ACCOUNTS:
         raise HTTPException(401)
-    return {"id": ACCOUNTS[token], "role": "anon" if token == "wrong-role" else "authenticated",
+    user = {"id": ACCOUNTS[token], "role": "anon" if token == "wrong-role" else "authenticated",
             "is_anonymous": token == "anonymous"}
+    if token in {"plan-test", "plan-unconfirmed"}:
+        user.update(email=TEST_PLAN_EMAIL, app_metadata=test_plan_metadata,
+                    email_confirmed_at="2026-12-01T00:00:00Z" if token == "plan-test" else None)
+    elif token == "plan-unrelated":
+        user.update(email="otra-cuenta@example.test", email_confirmed_at="2026-12-01T00:00:00Z",
+                    user_metadata={"email": TEST_PLAN_EMAIL}, app_metadata={"licitia_test_plan": "enterprise"})
+    return user
+
+
+@app.put("/auth/v1/admin/users/{user_id}")
+async def set_test_plan(user_id: str, request: Request):
+    assert user_id == ACCOUNTS["plan-test"]
+    assert request.headers["apikey"] == SERVICE_KEY
+    assert request.headers["authorization"] == f"Bearer {SERVICE_KEY}"
+    body = await request.json()
+    assert set(body) == {"app_metadata"}
+    metadata = body["app_metadata"]
+    assert set(metadata) == {"licitia_test_plan"} and metadata["licitia_test_plan"] in {"free", "pyme", "enterprise"}
+    test_plan_metadata.update(metadata)
+    return {"id": user_id, "app_metadata": test_plan_metadata}
 
 
 def plan_request(request):
@@ -66,7 +88,7 @@ def users(request: Request):
     for token, organization in memberships.items():
         if account == f"eq.{ACCOUNTS[token]}":
             return [{"organization_id": organization}]
-    assert account in {f"eq.{ACCOUNTS[token]}" for token in ("free", "quota", "rup-quota")}
+    assert account in {f"eq.{ACCOUNTS[token]}" for token in ("free", "quota", "rup-quota", "plan-unrelated")}
     return []
 
 

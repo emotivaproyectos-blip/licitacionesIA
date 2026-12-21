@@ -182,6 +182,33 @@ def payments(client, bases, fixtures):
     print("Wompi: authorized signature, disabled simulation, signed Sandbox webhook, persistence and idempotent replay", flush=True)
 
 
+def test_plan_access(client, base, fixture):
+    endpoint = base + WOMPI + "/test-plan"
+    signed_in = {"Authorization": "Bearer plan-test"}
+    assert client.get(endpoint).status_code == 401
+    assert client.post(endpoint, json={"plan_id": "enterprise"}).status_code == 401
+    for token in ("free", "plan-unconfirmed", "plan-unrelated"):
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.get(endpoint, headers=headers).json() == {"available": False, "plan_id": None}
+        assert client.post(endpoint, headers=headers, json={"plan_id": "enterprise"}).status_code == 403
+
+    assert client.get(endpoint, headers=signed_in).json() == {"available": True, "plan_id": None}
+    assert client.post(endpoint, headers=signed_in, json={"plan_id": "unknown"}).status_code == 400
+    before = client.get(fixture + "/remaining-state").json()
+    chat_url = base + "/api/v1/chat/tender-query"
+    for plan in ("pyme", "enterprise", "free"):
+        expected = {"available": True, "plan_id": plan}
+        selected = client.post(endpoint, headers=signed_in, json={"plan_id": plan})
+        assert selected.status_code == 200 and selected.json() == expected, selected.text
+        assert selected.headers["cache-control"] == "private, no-store"
+        assert client.get(endpoint, headers=signed_in).json() == expected
+        chat = client.post(chat_url, headers=signed_in, json={"query": "¿Cuál es el presupuesto oficial?"})
+        assert chat.status_code == (403 if plan == "free" else 200), chat.text
+    after = client.get(fixture + "/remaining-state").json()
+    assert before["payments"] == after["payments"] and before["subscriptions"] == after["subscriptions"]
+    print("Test plans: verified individual account only, selection persists, paid features follow plan, no Wompi mutations", flush=True)
+
+
 def alerts(client, bases, fixtures):
     same([client.post(base + ALERTS) for base in bases], 403)
     expected = {"status":"completed","sent":1,"skipped":0,"no_matches":0,"failed":0}
@@ -250,6 +277,7 @@ def main():
         diagnosis(client, bases, fixtures)
         support(client, bases)
         alerts(client, bases, fixtures)
+        test_plan_access(client, bases[-1], fixtures[-1])
         payments(client, bases, fixtures)
         gmail(client, binary, env, implementations)
 
