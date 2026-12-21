@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { VaultDocument } from '../services/companyVaultService.ts';
 import { supabase } from '../services/supabase.ts';
-import { buildVaultReviewBatches, reviewVaultRequirements, verifiedVaultCitations } from '../services/vaultDiagnosis.ts';
+import { buildVaultReviewBatches, reviewVaultRequirements, vaultReviewCandidates, verifiedVaultCitations } from '../services/vaultDiagnosis.ts';
 
 const company = { name: 'Empresa de prueba', nit: '900.123.456-7' };
 const requirement = { id: 7, title: 'Acreditar dos contratos', quote: 'El proponente acreditará dos contratos de suministro terminados.' };
@@ -84,6 +84,15 @@ test('duplicate simulated pages use the original documents and require the simul
   assert.equal(verifiedVaultCitations({ matches: [{ requirement_id: 7, evidence }] }, batch, vault).size, 0);
   const verified = verifiedVaultCitations({ matches: [{ requirement_id: 7, evidence, simulation: true }] }, batch, vault);
   assert.deepEqual(verified.get(7)?.map(citation => citation.simulation), [true, true]);
+});
+
+test('the review includes citations grounded across multiple lines and prioritizes summed qualifying contracts', () => {
+  const first = { title: 'Garantía', quote: 'Presentar la garantía de seriedad.', page: 26, numeral: '2.1',
+    full_line: true, verification_note: null };
+  const experience = { ...first, title: 'Experiencia mínima habilitante', page: 27, numeral: 'c',
+    full_line: false, quote: 'Presentar contratos terminados cuya sumatoria sea igual al presupuesto oficial.' };
+  const ungrounded = { ...experience, numeral: null, verification_note: 'Comprueba el numeral.' };
+  assert.deepEqual(vaultReviewCandidates([first, experience, ungrounded], false).map(row => row.id), [1, 0]);
 });
 
 function paragraphs(index: number) {

@@ -2,12 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import { FileSearch, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
 import { isUsableVaultDocument, type VaultDocument } from '../services/companyVaultService';
 import { diagnosisSourceVersions, type DiagnosedRequirement, type DiagnosisSource } from '../services/diagnosisConfirmations';
-import { normalizeProcurementText } from '../services/procurementModalities';
 import {
   analyzeDiagnosisDocument, fetchOfficialTenderPdf, mentionsProcessReference, verifyCompanySupport,
   type CitedRequirement,
 } from '../services/tenderDiagnosis';
-import { readVaultForDiagnosis, readVaultSupport, reviewVaultRequirements, type VaultCitation } from '../services/vaultDiagnosis';
+import { readVaultForDiagnosis, readVaultSupport, requiresRupReview, reviewVaultRequirements, vaultReviewCandidates, type VaultCitation } from '../services/vaultDiagnosis';
 
 interface Props {
   companyNit: string;
@@ -31,10 +30,6 @@ const MAX_CACHED_RESULTS = 12;
 const pendingStyle = 'rounded-full bg-amber-50 px-2 py-1 text-xs font-semibold text-amber-800 dark:bg-amber-950/50 dark:text-amber-300';
 const verifiedStyle = 'rounded-full bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300';
 const linkStyle = 'inline-flex items-center gap-1 text-sm font-semibold text-blue-700 underline underline-offset-2 dark:text-blue-300';
-
-function requiresRupReview(row: CitedRequirement, rupExempt: boolean) {
-  return rupExempt && /\b(?:rup|registro unico de proponentes)\b/.test(normalizeProcurementText(row.title));
-}
 
 function openSupport(document: VaultDocument, file: Blob, page?: number) {
   const url = URL.createObjectURL(file);
@@ -87,12 +82,7 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
   useEffect(() => {
     if (!isActive || !completed || sources.length !== 1 || notes.some(note => note.includes('La referencia no aparece'))
         || vaultFiles?.documents !== supports || !vaultFiles.result.readable.length) return;
-    const candidates = requirements.flatMap((row, id) => {
-      const quote = row.quote;
-      if (!quote || !row.page || !row.numeral || !row.full_line || row.verification_note
-          || quote.length < 12 || quote.length > 2400 || row.title.length > 180 || requiresRupReview(row, rupExempt)) return [];
-      return [{ id, title: row.title, quote }];
-    });
+    const candidates = vaultReviewCandidates(requirements, rupExempt);
     if (!candidates.length) return;
 
     const controller = new AbortController();
@@ -343,8 +333,6 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
                   </li>)}
                 </ul>
               </div>}
-              {!evidence && !vaultProgress && !vaultError && vaultFiles?.documents === supports && row.full_line && !rupToReview
-                && <p className="text-sm text-slate-600 dark:text-slate-300">La bóveda no aportó evidencia suficiente para este requisito.</p>}
             </li>;
           })}
         </ul>

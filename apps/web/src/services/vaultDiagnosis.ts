@@ -3,7 +3,7 @@ import { API_BASE_URL } from './api';
 import type { VaultDocument } from './companyVaultService';
 import type { PdfTextPage } from './pdfPageText';
 import { normalizeProcurementText } from './procurementModalities';
-import { relatedVaultSupports, type CompanyEvidence } from './tenderDiagnosis';
+import { relatedVaultSupports, type CitedRequirement, type CompanyEvidence } from './tenderDiagnosis';
 import { readVaultFile } from './vaultFiles';
 
 const MAX_PASSAGE = 1_600;
@@ -16,6 +16,23 @@ export interface VaultReviewRequirement {
   id: number;
   title: string;
   quote: string;
+}
+
+export function requiresRupReview(row: CitedRequirement, rupExempt: boolean) {
+  return rupExempt && /\b(?:rup|registro unico de proponentes)\b/.test(normalizeProcurementText(row.title));
+}
+
+export function vaultReviewCandidates(requirements: CitedRequirement[], rupExempt: boolean): VaultReviewRequirement[] {
+  const candidates = requirements.flatMap((row, id) => {
+    const { quote, page, numeral, title, verification_note } = row;
+    if (!quote || !page || !numeral || verification_note || quote.length < 12 || quote.length > 2400
+        || title.length > 180 || requiresRupReview(row, rupExempt)) return [];
+    return [{ id, title, quote }];
+  });
+  // Evaluate clauses for the bidder's qualifying contracts before ancillary clauses.
+  const priority = (row: VaultReviewRequirement) =>
+    Number(/\bexperiencia\b/.test(normalizeProcurementText(row.title)) && /\bsumatoria\b/.test(normalizeProcurementText(row.quote)));
+  return candidates.sort((left, right) => priority(right) - priority(left));
 }
 
 export interface VaultCitation {
@@ -240,6 +257,8 @@ export function verifiedVaultCitations(raw: unknown, batch: Batch, documents: Re
   return results;
 }
 
+class VaultBatchUnavailable extends Error {}
+
 export async function reviewVaultRequirements(
   requirements: VaultReviewRequirement[], documents: ReadDocument[], company: { nit: string; name: string }, signal: AbortSignal,
   onBatch: (matches: Map<number, VaultCitation[]>, processed: number) => void,
@@ -272,16 +291,22 @@ export async function reviewVaultRequirements(
     if (!response) throw new Error('No pudimos conectar con el servicio de verificación de la bóveda.');
     if (response.status === 401 || response.status === 403) throw new Error('Inicia sesión nuevamente para verificar la bóveda.');
     if (response.status === 429) throw new Error('Se alcanzó el límite de verificación. Intenta en un minuto.');
-    if (!response.ok) throw new Error('No pudimos completar la verificación de la bóveda con Gemini.');
+    if (!response.ok) throw new VaultBatchUnavailable('Parte de la revisión de la bóveda con Gemini quedó pendiente.');
     const matches = verifiedVaultCitations(await response.json(), batch, documents);
     signal.throwIfAborted();
     processed += batch.requirements.length;
     onBatch(matches, processed);
   }
 
+  let partialFailure: unknown;
   for (let index = 0; index < batches.length; index += 2) {
     const settled = await Promise.allSettled(batches.slice(index, index + 2).map(reviewBatch));
     const failed = settled.find(result => result.status === 'rejected');
-    if (failed) throw failed.reason;
+    signal.throwIfAborted();
+    if (failed) {
+      if (!(failed.reason instanceof VaultBatchUnavailable)) throw failed.reason;
+      partialFailure ??= failed.reason;
+    }
   }
+  if (partialFailure) throw partialFailure;
 }
