@@ -18,6 +18,8 @@ import {
   fetchWompiConfiguration,
   initiateWompiCheckout,
   waitForWompiSubscription,
+  activateTestPlan,
+  type TestPlanAccess,
 } from '../services/payments';
 import { 
   PlanId, 
@@ -33,6 +35,9 @@ interface SubscriptionModalProps {
   organizationId?: string;
   companyName?: string;
   onPlanUpgraded: (newPlanId: PlanId) => void;
+  testPlanAccess?: TestPlanAccess;
+  testPlanError: boolean;
+  onTestPlanChanged: (access: TestPlanAccess) => void;
 }
 
 export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
@@ -42,7 +47,10 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   userEmail,
   organizationId,
   companyName,
-  onPlanUpgraded
+  onPlanUpgraded,
+  testPlanAccess,
+  testPlanError,
+  onTestPlanChanged,
 }) => {
   const [isYearly, setIsYearly] = useState(false);
   const [processingPlanId, setProcessingPlanId] = useState<string | null>(null);
@@ -52,9 +60,11 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
     plan: Plan;
     result: Awaited<ReturnType<typeof initiateWompiCheckout>>;
   }>();
+  const testPlanAvailable = testPlanAccess?.available === true;
+  const checkingTestAccess = Boolean(userEmail && !testPlanAccess);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || testPlanAvailable || checkingTestAccess) return;
     let active = true;
     void fetchWompiConfiguration()
       .then(value => { if (active) setConfig(value); })
@@ -62,7 +72,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
         if (active) setNotice({ kind: 'error', text: 'No se pudo consultar el estado de Wompi.' });
       });
     return () => { active = false; };
-  }, [isOpen]);
+  }, [isOpen, testPlanAvailable, checkingTestAccess]);
 
   if (!isOpen) return null;
 
@@ -84,6 +94,21 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
   };
 
   const handleSelectPlan = async (plan: Plan) => {
+    if (processingPlanId || checkingTestAccess) return;
+    if (testPlanAvailable) {
+      setNotice(undefined);
+      setProcessingPlanId(plan.id);
+      try {
+        const access = await activateTestPlan(plan.id);
+        onTestPlanChanged(access);
+        setNotice({ kind: 'success', text: plan.name + ' está activo para pruebas.' });
+      } catch (error) {
+        setNotice({ kind: 'error', text: error instanceof Error ? error.message : 'No se pudo activar el plan de prueba.' });
+      } finally {
+        setProcessingPlanId(null);
+      }
+      return;
+    }
     if (plan.id === 'free' || plan.id === currentPlanId || processingPlanId || receipt) return;
     if (!organizationId || !userEmail) {
       setNotice({kind: 'info', text: 'Inicia sesión con una cuenta de tu empresa para pagar.'});
@@ -132,13 +157,15 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <span className="px-2 py-0.5 text-[10px] font-bold bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 rounded-full border border-blue-200">
-                  SUSCRIPCIÓN OFICIAL
+                  {testPlanAvailable ? 'ACCESO DE PRUEBA' : 'SUSCRIPCIÓN OFICIAL'}
                 </span>
                 <h3 className="font-bold text-base text-slate-900 dark:text-white">
                   Planes y Precios Emotiva LicitIA
                 </h3>
               </div>
-              <p className="text-xs text-slate-500">Selecciona el plan que se adapte a tu volumen de postulación a licitaciones públicas.</p>
+              <p className="text-xs text-slate-500">{testPlanAvailable
+                ? 'Los planes de esta cuenta se activan sin cobro.'
+                : 'Selecciona el plan que se adapte a tu volumen de postulación a licitaciones públicas.'}</p>
             </div>
           </div>
           <button 
@@ -182,7 +209,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
         )}
 
         {/* SELECTOR DE FACTURACIÓN MENSUAL vs ANUAL (20% DESCUENTO) */}
-        <div className="flex flex-col items-center gap-1.5 mx-auto">
+        {!testPlanAvailable && <div className="flex flex-col items-center gap-1.5 mx-auto">
           <div className="flex items-center justify-center gap-2 bg-slate-100 dark:bg-slate-900 p-1.5 rounded-2xl border border-slate-200 dark:border-slate-800 w-fit text-xs">
             <button
               onClick={() => setIsYearly(false)}
@@ -215,9 +242,13 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               ? '💡 En facturación anual pagas los 12 meses por anticipado con 20% de descuento (ahorras más de 2 meses en el año).'
               : 'Cobro mensual recurrente sin permanencia. Cancela o cambia de plan en cualquier momento.'}
           </p>
-        </div>
+        </div>}
 
-        {notice ? (
+        {checkingTestAccess ? (
+          <p role="status" className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 text-xs">
+            {testPlanError ? 'No se pudo consultar el acceso. Vuelve a abrir Planes para reintentar.' : 'Consultando los planes disponibles para tu cuenta…'}
+          </p>
+        ) : notice ? (
           <div role="status" className="rounded-xl border border-slate-200 dark:border-slate-700 p-3 text-xs">
             <p>{notice.text}</p>
             {receipt && (
@@ -227,7 +258,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               </button>
             )}
           </div>
-        ) : config?.checkout_available === false && (
+        ) : !testPlanAvailable && config?.checkout_available === false && (
           <p role="status" className="rounded-xl border border-amber-200 p-3 text-xs text-amber-800 dark:text-amber-200">
             El pago con Wompi aún no está habilitado para este entorno.
           </p>
@@ -236,7 +267,9 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
         {/* REJILLA DE PLANES SAAS */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {SAAS_PLANS.map((plan) => {
-            const isCurrent = plan.id === currentPlanId;
+            const isCurrent = testPlanAvailable
+              ? plan.id === (testPlanAccess?.plan_id ?? (currentPlanId === 'free' ? 'free' : null))
+              : plan.id === currentPlanId;
 
             return (
               <div 
@@ -283,7 +316,9 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                   </div>
 
                   <div className="border-t border-b border-slate-100 dark:border-slate-800 py-3 space-y-2">
-                    {plan.id === 'free' ? (
+                    {testPlanAvailable ? (
+                      <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">Sin cobro para esta cuenta</p>
+                    ) : plan.id === 'free' ? (
                       <div>
                         <div className="flex items-baseline gap-1">
                           <span className="text-2xl font-black text-slate-900 dark:text-white">$0</span>
@@ -354,7 +389,8 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                 {/* BOTÓN SELECCIONAR PLAN WIDGET WOMPI */}
                 <button
                   onClick={() => handleSelectPlan(plan)}
-                  disabled={isCurrent || plan.id === 'free' || processingPlanId !== null || Boolean(receipt) || !config?.checkout_available}
+                  disabled={isCurrent || processingPlanId !== null || checkingTestAccess
+                    || (!testPlanAvailable && (plan.id === 'free' || Boolean(receipt) || !config?.checkout_available))}
                   className={`w-full py-2.5 rounded-xl text-xs font-bold transition-all mt-6 flex items-center justify-center gap-1.5 ${
                     isCurrent
                       ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-default border border-slate-200 dark:border-slate-700'
@@ -366,9 +402,11 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
                   }`}
                 >
                   {processingPlanId === plan.id ? (
-                    <span>Abriendo pasarela Wompi...</span>
+                    <span>{testPlanAvailable ? 'Activando plan de prueba…' : 'Abriendo pasarela Wompi...'}</span>
                   ) : isCurrent ? (
                     <span>Plan Actual Activo</span>
+                  ) : testPlanAvailable ? (
+                    <span>{plan.id === 'free' ? 'Volver a Explorador RUP' : `Activar ${plan.isEnterprise ? 'Enterprise' : 'Pyme'} de prueba`}</span>
                   ) : plan.id === 'free' ? (
                     <span>Disponible al vencer tu plan</span>
                   ) : plan.isEnterprise ? (
@@ -398,7 +436,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
         </div>
 
         {/* PIE DE PÁGINA MEDIOS DE PAGO COLOMBIA */}
-        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500 flex-wrap gap-2">
+        {!testPlanAvailable && <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500 flex-wrap gap-2">
           <div className="flex items-center gap-2">
             <Lock className="w-3.5 h-3.5 text-slate-400" />
             <span>Pagos procesados de forma 100% segura por <strong>Wompi Bancolombia</strong>.</span>
@@ -411,7 +449,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
           <div className="flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-300">
             <span>PSE</span> • <span>Nequi</span> • <span>Bancolombia</span> • <span>Visa/Mastercard</span>
           </div>
-        </div>
+        </div>}
 
 
       </div>

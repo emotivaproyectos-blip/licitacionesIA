@@ -215,6 +215,35 @@ interface ActiveSubscription {
   wompi_reference: string | null;
 }
 
+export interface TestPlanAccess {
+  available: boolean;
+  plan_id: Plan['id'] | null;
+}
+
+async function requestTestPlan(planId?: Plan['id']): Promise<TestPlanAccess> {
+  const authorization = await apiAuthorization();
+  const response = await fetch(API_BASE_URL + '/api/v1/payments/test-plan', {
+    headers: planId ? { ...authorization, 'Content-Type': 'application/json' } : authorization,
+    method: planId ? 'POST' : 'GET',
+    body: planId ? JSON.stringify({ plan_id: planId }) : undefined,
+    signal: AbortSignal.timeout(12_000),
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => null);
+    throw new Error(typeof error?.detail === 'string' ? error.detail : 'No se pudo consultar o activar el plan de prueba.');
+  }
+  return response.json();
+}
+
+export function fetchTestPlanAccess(): Promise<TestPlanAccess> {
+  return requestTestPlan();
+}
+
+export function activateTestPlan(planId: Plan['id']): Promise<TestPlanAccess> {
+  return requestTestPlan(planId);
+}
+
 export async function fetchOrganizationSubscription(organizationId: string): Promise<ActiveSubscription | null> {
   const response = await fetch(API_BASE_URL + '/api/v1/payments/subscription/' + encodeURIComponent(organizationId), {
     headers: await apiAuthorization(),

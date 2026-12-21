@@ -102,6 +102,7 @@ import {
 } from './services/recommendationService';
 import { loadCompanyVault, VaultDocument } from './services/companyVaultService';
 import { localWorkspaceCompanies, normalizeCompanyKey, refreshCompanyWorkspace, workspaceChanged } from './services/companyWorkspace';
+import { fetchTestPlanAccess, type TestPlanAccess } from './services/payments';
 import { 
   PlanId, 
   PLAN_LIMITS_MAP, 
@@ -402,11 +403,15 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
 
   // ESTADO MONETIZACIÓN SAAS Y PLANES CON RESTRICCIONES
   const [isSubModalOpen, setIsSubModalOpen] = useState(false);
-  const [currentPlanId, setCurrentPlanId] = useState<PlanId>('free');
+  const [subscribedPlanId, setSubscribedPlanId] = useState<PlanId>('free');
+  const [testPlanAccess, setTestPlanAccess] = useState<TestPlanAccess>();
+  const [testPlanError, setTestPlanError] = useState(false);
+  const testPlanRequest = useRef(0);
   const [evalUsage, setEvalUsage] = useState(() => getMonthlyEvaluationsUsage());
   const [isPlanGateOpen, setIsPlanGateOpen] = useState(false);
   const [gateFeatureType, setGateFeatureType] = useState<GateFeatureType>('evaluations_limit');
 
+  const currentPlanId = (testPlanAccess?.available ? testPlanAccess.plan_id : null) ?? subscribedPlanId;
   const planLimits = PLAN_LIMITS_MAP[currentPlanId];
 
   const triggerPlanGate = (feat: GateFeatureType) => {
@@ -415,9 +420,39 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   };
 
   const handlePlanUpgraded = (newPlanId: PlanId) => {
-    setCurrentPlanId(newPlanId);
+    setSubscribedPlanId(newPlanId);
     setEvalUsage(getMonthlyEvaluationsUsage());
   };
+
+  const handleTestPlanChanged = (access: TestPlanAccess) => {
+    testPlanRequest.current++;
+    setTestPlanAccess(access);
+    setTestPlanError(false);
+    setEvalUsage(getMonthlyEvaluationsUsage());
+  };
+
+  useEffect(() => {
+    if (!accountId) return;
+    let active = true;
+    const refresh = async () => {
+      const request = ++testPlanRequest.current;
+      try {
+        const access = await fetchTestPlanAccess();
+        if (active && request === testPlanRequest.current) {
+          setTestPlanAccess(access);
+          setTestPlanError(false);
+        }
+      } catch {
+        if (active && request === testPlanRequest.current) setTestPlanError(true);
+      }
+    };
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refresh);
+    };
+  }, [accountId, isSubModalOpen]);
 
   // ESTADO MODAL EXPEDIENTE REAL Y ASISTENTE DE RADICACIÓN
   const [isDossierModalOpen, setIsDossierModalOpen] = useState(false);
@@ -565,7 +600,7 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
     const refresh = async () => {
       const requested = ++version;
       const plan = await syncPlanWithServer(subscribedOrganization);
-      if (active && requested === version) setCurrentPlanId(plan);
+      if (active && requested === version) setSubscribedPlanId(plan);
     };
     void refresh();
     window.addEventListener('focus', refresh);
@@ -1452,6 +1487,9 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           organizationId={userSession?.organizationId}
           companyName={company.name}
           onPlanUpgraded={handlePlanUpgraded}
+          testPlanAccess={testPlanAccess}
+          testPlanError={testPlanError}
+          onTestPlanChanged={handleTestPlanChanged}
         />
       </div>
     );
@@ -2196,6 +2234,9 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         organizationId={userSession?.organizationId}
         companyName={company.name}
         onPlanUpgraded={handlePlanUpgraded}
+        testPlanAccess={testPlanAccess}
+        testPlanError={testPlanError}
+        onTestPlanChanged={handleTestPlanChanged}
       />
 
       {/* MODAL DE RESTRICCIÓN Y MEJORA DE PLAN (GATING) */}
