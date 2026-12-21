@@ -1,6 +1,7 @@
 import {
-  hasLocalVaultFile, loadCompanyVault, readLocalVault, saveCompanyVault, setSyncedVault, type VaultDocument,
+  hasLocalVaultFile, isUsableVaultDocument, loadCompanyVault, readLocalVault, saveCompanyVault, setSyncedVault, type VaultDocument,
 } from './companyVaultService';
+import { diagnosisCitationKey, type DiagnosisConfirmation } from './diagnosisConfirmations';
 import {
   applicationKey, readLocalApplications, saveApplicationsHistory, setSyncedApplications, type ApplicationRecord,
 } from './submissionsService';
@@ -16,6 +17,7 @@ interface Workspace {
   applications: ApplicationRecord[];
   removedDocuments: string[];
   removedApplications: string[];
+  diagnosisConfirmations?: DiagnosisConfirmation[];
 }
 
 type WorkspaceRow = { revision: number; workspace: Workspace };
@@ -187,6 +189,37 @@ export async function addCloudVaultDocument(nit: string, accountId: string | und
   });
 }
 
+export async function loadDiagnosisConfirmations(nit: string, accountId: string, processKey: string) {
+  const scope = scopeFor(nit, accountId);
+  return serialize(scope, async () => {
+    const { data, error } = await scopedRows(scope).maybeSingle<WorkspaceRow>();
+    if (error) throw new Error('No pudimos recuperar las vinculaciones guardadas.');
+    return (data?.workspace.diagnosisConfirmations ?? []).filter(item => item.processKey === processKey);
+  });
+}
+
+export async function saveDiagnosisConfirmation(nit: string, accountId: string, confirmation: DiagnosisConfirmation, remove = false) {
+  const scope = scopeFor(nit, accountId);
+  const { processKey, sourceVersion, requirement, documentId } = confirmation;
+  const citation = diagnosisCitationKey(sourceVersion, requirement);
+  return serialize(scope, async () => {
+    const workspace = await updateWorkspace(scope, current => {
+      if (!remove && !current.documents.some(doc => doc.id === documentId && isUsableVaultDocument(doc))) {
+        throw new Error('El soporte debe estar disponible en la bóveda sincronizada antes de vincularlo.');
+      }
+      const confirmations = current.diagnosisConfirmations ?? [];
+      const remaining = confirmations.filter(item => (
+        item.processKey !== processKey
+        || diagnosisCitationKey(item.sourceVersion, item.requirement) !== citation
+        || (remove && item.documentId !== documentId)
+      ));
+      if (remove && remaining.length === confirmations.length) return current;
+      return { ...current, diagnosisConfirmations: remove ? remaining : [...remaining, confirmation] };
+    });
+    return (workspace.diagnosisConfirmations ?? []).filter(item => item.processKey === processKey);
+  });
+}
+
 export async function removeCloudVaultDocuments(nit: string, accountId?: string, documentId?: string) {
   const scope = scopeFor(nit, accountId);
   return serialize(scope, async () => {
@@ -195,6 +228,7 @@ export async function removeCloudVaultDocuments(nit: string, accountId?: string,
     const workspace = await updateWorkspace(scope, current => ({
       ...current,
       documents: current.documents.filter(doc => !shouldRemove(doc)),
+      diagnosisConfirmations: current.diagnosisConfirmations?.filter(item => documentId && item.documentId !== documentId),
       removedDocuments: [...new Set([...current.removedDocuments, ...[...local, ...current.documents]
         .filter(shouldRemove).map(doc => doc.id), ...(documentId ? [documentId] : [])])],
     }));

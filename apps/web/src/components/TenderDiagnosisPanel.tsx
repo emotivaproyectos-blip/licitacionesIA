@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { FileSearch, ExternalLink, Loader2, ShieldCheck } from 'lucide-react';
 import { getVaultDocumentKind, isUsableVaultDocument, loadCompanyVault, type VaultDocument } from '../services/companyVaultService';
+import { loadDiagnosisConfirmations, saveDiagnosisConfirmation } from '../services/companyWorkspace';
+import {
+  diagnosisCitationKey, diagnosisSourceVersions, restoreDiagnosisRequirements,
+  type DiagnosedRequirement, type DiagnosisConfirmation, type DiagnosisSource,
+} from '../services/diagnosisConfirmations';
 import { normalizeProcurementText } from '../services/procurementModalities';
 import {
   analyzeDiagnosisDocument, fetchOfficialTenderPdf, mentionsProcessReference, relatedVaultSupports, verifyCompanySupport,
@@ -18,15 +23,6 @@ interface Props {
   secopId?: string;
   rupExempt: boolean;
   onOpenVault: () => void;
-}
-
-interface DiagnosisSource {
-  name: string;
-  url: string;
-}
-
-interface DiagnosedRequirement extends CitedRequirement {
-  source: DiagnosisSource;
 }
 
 const officialResults = new Map<string, { requirements: CitedRequirement[]; notes: string[] }>();
@@ -65,10 +61,52 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
   const [completed, setCompleted] = useState(false);
   const [supports, setSupports] = useState<VaultDocument[]>([]);
   const [parsedSupports, setParsedSupports] = useState<CompanyEvidence[]>([]);
-  const [confirmed, setConfirmed] = useState<Record<number, string>>({});
-  const [selected, setSelected] = useState<Record<number, string>>({});
+  const [confirmations, setConfirmations] = useState<DiagnosisConfirmation[] | null>(null);
+  const [confirmationError, setConfirmationError] = useState('');
+  const [confirmationRetry, setConfirmationRetry] = useState(0);
+  const [savingConfirmation, setSavingConfirmation] = useState(false);
+  const [selected, setSelected] = useState<Record<string, string>>({});
+  const processReference = secopId?.trim() || processUrl || normalizeProcurementText(processNumber);
+  const processKey = processReference ? JSON.stringify([sourcePlatform, processReference]) : '';
+
+  const activeConfirmations = useMemo(() => (confirmations ?? []).filter(item =>
+    supports.some(doc => doc.id === item.documentId)), [confirmations, supports]);
+  const displayedRequirements = useMemo(() => restoreDiagnosisRequirements(requirements, sources, activeConfirmations),
+    [requirements, sources, activeConfirmations]);
+  const confirmedDocuments = useMemo(() => new Map(activeConfirmations.map(item => [
+    diagnosisCitationKey(item.sourceVersion, item.requirement), item.documentId,
+  ])), [activeConfirmations]);
 
   useEffect(() => () => sources.forEach(source => URL.revokeObjectURL(source.url)), [sources]);
+
+  useEffect(() => {
+    if (!accountId || !processKey) return;
+    let active = true;
+    setConfirmations(null);
+    setConfirmationError('');
+    void loadDiagnosisConfirmations(companyNit, accountId, processKey).then(saved => {
+      if (active) setConfirmations(saved);
+    }).catch(() => {
+      if (active) setConfirmationError('No pudimos recuperar las vinculaciones guardadas.');
+    });
+    return () => { active = false; };
+  }, [accountId, companyNit, processKey, confirmationRetry]);
+
+  async function changeConfirmation(row: DiagnosedRequirement, documentId: string, remove = false) {
+    if (!accountId || !processKey || confirmations === null || savingConfirmation) return;
+    const { source, ...requirement } = row;
+    setSavingConfirmation(true);
+    setConfirmationError('');
+    try {
+      setConfirmations(await saveDiagnosisConfirmation(companyNit, accountId, {
+        processKey, sourceVersion: source.version, requirement, documentId,
+      }, remove));
+    } catch (failure) {
+      setConfirmationError(failure instanceof Error ? failure.message : 'No pudimos guardar la vinculación.');
+    } finally {
+      setSavingConfirmation(false);
+    }
+  }
 
   useEffect(() => {
     const current = loadCompanyVault(companyNit, accountId).filter(isUsableVaultDocument);
@@ -112,7 +150,6 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
     setSources([]);
     setNotes([]);
     setSelected({});
-    setConfirmed({});
   }
 
   const runDiagnosis = useCallback(async (manualFiles?: File[]) => {
@@ -128,7 +165,6 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
     setSources([]);
     setNotes([]);
     setSelected({});
-    setConfirmed({});
     const rows: DiagnosedRequirement[] = [];
     const scanNotes: string[] = [];
     let interrupted = false;
@@ -143,8 +179,11 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
         if (version) cacheKey = JSON.stringify([accountId, processNumber, file.name, version]);
         inputs = [file];
       }
+      const versions = await diagnosisSourceVersions(inputs);
       signal.throwIfAborted();
-      const analyzedSources = inputs.map(file => ({ name: file.name, url: URL.createObjectURL(file) }));
+      const analyzedSources = inputs.map((file, index) => ({
+        name: file.name, url: URL.createObjectURL(file), version: versions[index],
+      }));
       setSources(analyzedSources);
       const saved = cacheKey ? officialResults.get(cacheKey) : undefined;
       if (saved) {
@@ -263,9 +302,15 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
 
       {completed && <>
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
-          <h4 className="font-bold">Requisitos identificados ({requirements.length})</h4>
+          <h4 className="font-bold">Requisitos identificados ({displayedRequirements.length})</h4>
           <button type="button" onClick={onOpenVault} className={linkStyle}>Abrir bóveda documental</button>
         </div>
+        {confirmationError && <div className="flex flex-wrap items-center gap-2">
+          <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{confirmationError}</p>
+          {confirmations === null && <button type="button" className={linkStyle} onClick={() => setConfirmationRetry(value => value + 1)}>
+            Reintentar lectura
+          </button>}
+        </div>}
         {sources.length === 1 && <a href={sources[0].url} target="_blank" rel="noreferrer" className={linkStyle}>
           {sources[0].name} <ExternalLink className="h-3.5 w-3.5" />
         </a>}
@@ -274,16 +319,17 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
           <summary className="cursor-pointer font-semibold">Por verificar · Páginas pendientes de revisión</summary>
           <ul className="mt-2 list-disc space-y-1 pl-5">{notes.map((note, index) => <li key={index}>{note}</li>)}</ul>
         </details>}
-        {!requirements.length && <p className="text-sm"><span className={pendingStyle}>Por verificar</span> Revisa el PDF original para identificar sus requisitos.</p>}
+        {!displayedRequirements.length && <p className="text-sm"><span className={pendingStyle}>Por verificar</span> Revisa el PDF original para identificar sus requisitos.</p>}
         <ul className="space-y-3">
-          {requirements.map((row, index) => {
+          {displayedRequirements.map((row, index) => {
             const rupToReview = rupExempt && /\b(?:rup|registro unico de proponentes)\b/.test(normalizeProcurementText(`${row.title} ${row.quote ?? ''}`));
             const verifiedCitation = !rupToReview && Boolean(row.page && row.numeral && row.quote);
-            const manual = verifiedCitation ? supports.find(doc => doc.id === confirmed[index] && isUsableVaultDocument(doc)) : undefined;
+            const citationKey = diagnosisCitationKey(row.source.version, row);
+            const manual = verifiedCitation ? supports.find(doc => doc.id === confirmedDocuments.get(citationKey)) : undefined;
             const automatic = verifiedCitation && !manual ? verifyCompanySupport(row, parsedSupports, companyNit) : undefined;
             const evidence = manual ?? automatic?.document;
             const candidates = relatedVaultSupports(`${row.title} ${row.quote ?? ''}`, supports);
-            const selectedDoc = supports.find(doc => doc.id === selected[index] && isUsableVaultDocument(doc));
+            const selectedDoc = supports.find(doc => doc.id === selected[citationKey]);
             return <li key={index} className="space-y-2.5 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <h5 className="min-w-0 break-words text-sm font-bold">{row.title}</h5>
@@ -304,7 +350,8 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
                   {automatic && <span>· Pág. {automatic.page}</span>}
                 </p>
                 {automatic && <p className="pl-5">{automatic.quote}</p>}
-                {manual && <button type="button" className="text-xs underline" onClick={() => setConfirmed(previous => ({ ...previous, [index]: '' }))}>Quitar confirmación</button>}
+                {manual && <button type="button" className="text-xs underline" disabled={savingConfirmation}
+                  onClick={() => void changeConfirmation(row, manual.id, true)}>Quitar confirmación</button>}
               </div> : <>
                 {verifiedCitation && <p className="text-sm text-slate-600 dark:text-slate-300">{candidates.length
                   ? <span>Soportes relacionados para revisar: {candidates.map(candidate => candidate.name).join(', ')}.</span>
@@ -312,14 +359,16 @@ export function TenderDiagnosisPanel({ companyNit, accountId, vaultDocs, process
                 {verifiedCitation && supports.length > 0 && <details className="text-sm">
                   <summary className="cursor-pointer font-semibold text-blue-700 dark:text-blue-300">Revisar y vincular soporte</summary>
                   <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <select aria-label={`Soporte para ${row.title}`} value={selected[index] ?? ''} onChange={event => setSelected(previous => ({ ...previous, [index]: event.target.value }))}
+                    <select aria-label={`Soporte para ${row.title}`} value={selected[citationKey] ?? ''} onChange={event => setSelected(previous => ({ ...previous, [citationKey]: event.target.value }))}
                       className="max-w-full rounded-md border border-slate-300 bg-transparent p-2 dark:border-slate-700 dark:bg-slate-900">
                       <option value="">Seleccionar de la bóveda</option>
                       {[...candidates, ...supports.filter(doc => !candidates.includes(doc))].map(doc => <option key={doc.id} value={doc.id}>{doc.filename}</option>)}
                     </select>
                     {selectedDoc && <>
                       <button type="button" className={linkStyle} onClick={() => showSupport(selectedDoc)}>Abrir soporte</button>
-                      <button type="button" className="rounded-md bg-emerald-700 px-2.5 py-2 font-semibold text-white" onClick={() => setConfirmed(previous => ({ ...previous, [index]: selectedDoc.id }))}>Confirmar que acredita el requisito</button>
+                      <button type="button" className="rounded-md bg-emerald-700 px-2.5 py-2 font-semibold text-white disabled:opacity-50"
+                        disabled={confirmations === null || savingConfirmation}
+                        onClick={() => void changeConfirmation(row, selectedDoc.id)}>Confirmar que acredita el requisito</button>
                     </>}
                   </div>
                 </details>}
