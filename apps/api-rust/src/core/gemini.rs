@@ -6,6 +6,7 @@ use url::Url;
 pub(crate) struct Gemini {
     client: Client,
     key: Option<String>,
+    vault_key: Option<String>,
     model: String,
     endpoint: Option<Url>,
     rup_endpoint: Option<Url>,
@@ -37,8 +38,10 @@ impl fmt::Display for GenerateError {
 
 impl Gemini {
     pub(crate) fn from_environment(env: &Env) -> Self {
-        let key = env.get::<String>("GEMINI_API_KEY2").filter(|key| !key.is_empty())
-            .or_else(|| env.get::<String>("GEMINI_API_KEY").filter(|key| !key.is_empty()));
+        let primary_key = env.get::<String>("GEMINI_API_KEY2").filter(|key| !key.trim().is_empty());
+        let secondary_key = env.get::<String>("GEMINI_API_KEY").filter(|key| !key.trim().is_empty());
+        let vault_key = secondary_key.clone().filter(|key| primary_key.as_ref().is_some_and(|primary| primary != key));
+        let key = primary_key.or(secondary_key);
         let model = env.get::<String>("GEMINI_MODEL").unwrap_or_else(|| LEGACY_MODEL.into());
         let rup_model = env.get::<String>("GEMINI_RUP_MODEL").filter(|value| !value.is_empty()).unwrap_or_else(|| LEGACY_MODEL.into());
         let base = match env.get::<String>("LICITIA_GEMINI_ORIGIN") {
@@ -55,7 +58,7 @@ impl Gemini {
         let diagnosis_fallback_endpoint = base.and_then(|url| generate_content_url(url, "gemini-3.5-flash-lite"));
         Self {
             client: Client::for_provider().timeout(40.seconds()).connect_timeout(40.seconds()),
-            key, model, endpoint, rup_endpoint, diagnosis_endpoint, diagnosis_fallback_endpoint,
+            key, vault_key, model, endpoint, rup_endpoint, diagnosis_endpoint, diagnosis_fallback_endpoint,
         }
     }
 
@@ -122,6 +125,25 @@ impl Gemini {
         first
     }
 
+    pub(crate) async fn verify_vault(&self, instruction: &str, prompt: &str, schema: Value) -> Result<String, GenerateError> {
+        let payload = json!({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "systemInstruction": {"parts": [{"text": instruction}]},
+            "generationConfig": {
+                "temperature": 0, "maxOutputTokens": 4096,
+                "responseMimeType": "application/json", "responseJsonSchema": schema,
+            },
+        });
+        let key = self.vault_key.as_deref();
+        let first = self.post_with_key(key, self.diagnosis_endpoint.as_ref(), payload.clone(), 18).await
+            .and_then(visible_content);
+        if matches!(first, Err(GenerateError::Connection | GenerateError::Status(404 | 502 | 503 | 504))) {
+            return self.post_with_key(key, self.diagnosis_fallback_endpoint.as_ref(), payload, 24).await
+                .and_then(visible_content);
+        }
+        first
+    }
+
     pub(crate) async fn rup_json(&self, prompt: &str) -> Option<String> {
         let response = self.post(self.rup_endpoint.as_ref(), json!({
             "contents": [{"parts": [{"text": prompt}]}],
@@ -142,7 +164,11 @@ impl Gemini {
     }
 
     async fn post(&self, endpoint: Option<&Url>, payload: Value, timeout_seconds: i64) -> Result<Response, GenerateError> {
-        let key = self.key.as_deref().ok_or(GenerateError::MissingKey)?;
+        self.post_with_key(self.key.as_deref(), endpoint, payload, timeout_seconds).await
+    }
+
+    async fn post_with_key(&self, key: Option<&str>, endpoint: Option<&Url>, payload: Value, timeout_seconds: i64) -> Result<Response, GenerateError> {
+        let key = key.ok_or(GenerateError::MissingKey)?;
         let endpoint = endpoint.ok_or(GenerateError::Connection)?;
         self.client.post(endpoint.to_string())
             .header("x-goog-api-key", key)
@@ -173,14 +199,20 @@ fn generate_content_url(mut url: Url, model: &str) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use laravel::axum::{Json, Router, http::StatusCode, routing::post};
+    use laravel::axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
 
     #[tokio::test]
     async fn diagnosis_keeps_its_schema_when_gemini_fails_over() {
         let router = Router::new()
-            .route("/primary", post(|Json(payload): Json<Value>| async move {
+            .route("/primary", post(|headers: laravel::axum::http::HeaderMap, Json(payload): Json<Value>| async move {
+                if headers.get("x-goog-api-key").unwrap() == "vault-fixture" {
+                    assert_eq!(payload.pointer("/contents/0/parts/0/text").and_then(Value::as_str), Some("soporte de prueba"));
+                    assert_eq!(payload.pointer("/generationConfig/responseJsonSchema/type").and_then(Value::as_str), Some("object"));
+                    return Json(json!({"candidates": [{"content": {"parts": [{"text": "{\"matches\":[]}"}]}}]})).into_response();
+                }
+                assert_eq!(headers.get("x-goog-api-key").unwrap(), "pliego-fixture");
                 assert_eq!(payload.pointer("/generationConfig/responseMimeType").and_then(Value::as_str), Some("application/json"));
-                StatusCode::SERVICE_UNAVAILABLE
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
             }))
             .route("/fallback", post(|Json(payload): Json<Value>| async move {
                 assert_eq!(payload.pointer("/generationConfig/responseJsonSchema/properties/pages/type").and_then(Value::as_str), Some("array"));
@@ -192,7 +224,8 @@ mod tests {
         let fixture = tokio::spawn(async move { laravel::axum::serve(listener, router).await.unwrap() });
         let model = Gemini {
             client: Client::for_provider().configure_transport(|transport| transport.no_proxy()),
-            key: Some("local-fixture".into()),
+            key: Some("pliego-fixture".into()),
+            vault_key: Some("vault-fixture".into()),
             model: String::new(),
             endpoint: None,
             rup_endpoint: None,
@@ -201,7 +234,9 @@ mod tests {
         };
         let app = laravel::Application::configure().create();
         let outcome = app.scope(async || model.diagnose("instrucciones de prueba", "pliego de prueba").await).await;
+        let vault = app.scope(async || model.verify_vault("instrucciones de prueba", "soporte de prueba", json!({"type": "object"})).await).await;
         fixture.abort();
+        assert_eq!(vault.ok().as_deref(), Some("{\"matches\":[]}"));
         assert_eq!(outcome.ok().as_deref(), Some("{\"pages\":[]}"));
     }
 }

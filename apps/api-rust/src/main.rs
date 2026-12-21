@@ -27,6 +27,7 @@ fn main() -> ExitCode {
     let evaluation = Arc::new(modules::tenders::Evaluation::new(analysis.clone(), use_redis));
     let tender_chat = Arc::new(modules::agents::TenderChat::new(analysis.clone(), use_redis));
     let diagnosis = Arc::new(modules::documents::Diagnosis::new(analysis.clone(), use_redis));
+    let vault_diagnosis = Arc::new(modules::documents::VaultDiagnosis::new(analysis.clone(), use_redis));
     let alerts = Arc::new(modules::alerts::Alerts::new(&env, source.clone()));
     let payments = Arc::new(modules::payments::Payments::new(&env));
     let rup_extraction = Arc::new(modules::documents::RupExtraction::new(analysis.clone(), use_redis));
@@ -48,7 +49,7 @@ fn main() -> ExitCode {
                 "api/v1/secop/audit-documents".into(),
                 "api/v1/rup/extract".into(), "api/v1/rup/upload-extract".into(),
                 "api/v1/proponent-profile/*".into(), "api/v1/secop/tender-diagnosis".into(),
-                "api/v1/secop/tender-diagnosis/source".into(),
+                "api/v1/secop/tender-diagnosis/source".into(), "api/v1/secop/tender-diagnosis/vault".into(),
                 "api/v1/payments/*".into(), "api/v1/support/send-ticket".into(), "api/v1/alerts/send-digest".into(),
                 "api/v1/intelligence/competitors".into(), "api/v1/intelligence/entities".into(),
                 "api/v1/intelligence/paa".into(),
@@ -84,6 +85,7 @@ fn main() -> ExitCode {
                     modules::documents::routes(router, auditor.clone());
                     modules::documents::rup_routes(router, rup_extraction.clone());
                     modules::documents::diagnosis_route(router, diagnosis.clone());
+                    modules::documents::vault_diagnosis_route(router, vault_diagnosis.clone());
                     modules::alerts::routes(router, alerts.clone());
                     modules::payments::routes(router, payments.clone());
                     modules::support::routes(router);

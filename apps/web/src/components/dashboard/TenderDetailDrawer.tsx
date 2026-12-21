@@ -706,6 +706,10 @@ export function TenderDetailDrawer({
             <TenderDiagnosisPanel
               key={JSON.stringify([accountId, company.nit, tender.source_platform, tender.id, tender.process_number])}
               companyNit={company.nit}
+              companyName={company.name}
+              closingDate={tender.closing_date}
+              budgetCop={tender.budget_cop}
+              isActive={isOpen && activeTab === 'matriz'}
               accountId={accountId}
               vaultDocs={vaultDocs}
               processUrl={tender.process_url}
