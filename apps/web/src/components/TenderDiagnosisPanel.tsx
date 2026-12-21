@@ -6,7 +6,7 @@ import {
   analyzeDiagnosisDocument, fetchOfficialTenderPdf, mentionsProcessReference, verifyCompanySupport,
   type CitedRequirement,
 } from '../services/tenderDiagnosis';
-import { pendingVaultMessages, readVaultForDiagnosis, readVaultSupport, requiresRupReview, reviewVaultRequirements, vaultReviewCandidates, type VaultCitation, type VaultPending } from '../services/vaultDiagnosis';
+import { groupVaultEvidence, pendingVaultMessages, readVaultForDiagnosis, readVaultSupport, requiresRupReview, reviewVaultRequirements, vaultReviewCandidates, type VaultCitation, type VaultPending } from '../services/vaultDiagnosis';
 
 interface Props {
   companyNit: string;
@@ -330,11 +330,10 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
               : vaultFiles?.documents === supports && !vaultFiles.result.readable.length
                 ? 'Falta una versión con texto legible de los archivos de la bóveda.'
               : 'LicitIA está revisando los archivos de la bóveda.';
-            const simulated = evidence?.some(citation => citation.simulation);
             return <li key={index} className="space-y-2.5 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <h5 className="min-w-0 break-words text-sm font-bold">{row.title}</h5>
-                <span className={evidence ? verifiedStyle : pendingStyle}>{simulated ? 'Cumple · prueba' : evidence ? 'Cumple · revisión automática' : 'Por verificar'}</span>
+                <span className={evidence ? verifiedStyle : pendingStyle}>{evidence ? 'Cumple' : 'Por verificar'}</span>
               </div>
               {row.page && row.quote ? <div className="space-y-1.5">
                 <a href={`${row.source.url}#page=${row.page}`} target="_blank" rel="noreferrer" className={`${linkStyle} break-all`}>
@@ -349,12 +348,17 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
               </p>}
               {evidence && <div className="space-y-2 rounded-lg bg-emerald-50 p-2.5 text-sm text-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
                 <p className="flex items-center gap-1.5 font-semibold"><ShieldCheck className="h-4 w-4" /> Soportes vinculados automáticamente</p>
-                {simulated && <p>Documentos ficticios de la cuenta de prueba. Sin validez para presentar ofertas.</p>}
                 <ul className="space-y-2 pl-5">
-                  {evidence.map(({ document, page, quote }, evidenceIndex) => <li key={evidenceIndex}>
-                    <button type="button" className="break-all text-left font-semibold underline" onClick={() => void showSupport(document, page)}>{document.filename}</button>
-                    {page && <span> · Pág. {page}</span>}
-                    <p className="break-words">{quote}</p>
+                  {groupVaultEvidence(evidence).map(({ key, document, page, holder, excerpts }) => <li key={key} className="space-y-1">
+                    <div>
+                      <button type="button" className="break-all text-left font-semibold underline" onClick={() => void showSupport(document, page)}>{document.filename}</button>
+                      {page && <span> · Pág. {page}</span>}
+                    </div>
+                    {holder && <dl className="flex flex-wrap gap-x-5 gap-y-1">
+                      <div><dt className="inline font-semibold">Razón social</dt>{' '}<dd className="inline">{holder.name}</dd></div>
+                      <div><dt className="inline font-semibold">NIT</dt>{' '}<dd className="inline">{holder.nit}</dd></div>
+                    </dl>}
+                    {[...excerpts].map(excerpt => <p className="break-words" key={excerpt}>{excerpt}</p>)}
                   </li>)}
                 </ul>
               </div>}

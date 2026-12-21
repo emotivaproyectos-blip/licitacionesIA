@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { VaultDocument } from '../services/companyVaultService.ts';
 import { supabase } from '../services/supabase.ts';
-import { buildVaultReviewBatches, reviewVaultRequirements, vaultReviewCandidates, verifiedVaultCitations } from '../services/vaultDiagnosis.ts';
+import { buildVaultReviewBatches, groupVaultEvidence, reviewVaultRequirements, vaultReviewCandidates, verifiedVaultCitations } from '../services/vaultDiagnosis.ts';
 
 const company = { name: 'Empresa de prueba', nit: '900.123.456-7' };
 const requirement = { id: 7, title: 'Acreditar dos contratos', quote: 'El proponente acreditará dos contratos de suministro terminados.' };
@@ -120,6 +120,30 @@ test('a provider limit keeps verified evidence and marks unprocessed requirement
   assert.deepEqual(verified, [7]);
   assert.deepEqual(pending.get(8), { reason: 'insufficient_evidence', excerpt: 'contratos de suministro' });
   assert.equal(pending.get(16)?.reason, 'rate_limited');
+});
+
+test('evidence uses standard company labels while keeping the original citations and document', () => {
+  const original = 'Razón social de prueba Emotiva Proyectos NIT del perfil de prueba 900.000.000-1 Objeto contractual simulado Instalaciones eléctricas.';
+  const amount = 'Valor total ejecutado $ 52.000.000 COP';
+  const vault = [{
+    ...documents[0], simulation: true,
+    pages: [{ page: 1, text: 'Contrato de suministro 001. ' + original + ' ' + amount }],
+  }];
+  const [batch] = buildVaultReviewBatches([requirement], vault, company);
+  const passage = batch.passages[0].id;
+  const verified = verifiedVaultCitations({ matches: [{ requirement_id: 7, simulation: true, evidence: [
+    { passage_id: passage, quote: original },
+    { passage_id: passage, quote: amount },
+  ] }] }, batch, vault);
+  const citations = verified.get(7)!;
+  const [view] = groupVaultEvidence(citations);
+  assert.equal(groupVaultEvidence(citations).length, 1);
+  assert.strictEqual(view.document, vault[0].document);
+  assert.equal(view.page, 1);
+  assert.deepEqual(view.holder, { name: 'Emotiva Proyectos', nit: '900.000.000-1' });
+  assert.deepEqual([...view.excerpts], ['Objeto contractual Instalaciones eléctricas.', amount]);
+  assert.equal(citations[0].quote, original);
+  assert.deepEqual([...groupVaultEvidence([{ ...citations[0], simulation: false }])[0].excerpts], [original]);
 });
 
 function paragraphs(index: number) {

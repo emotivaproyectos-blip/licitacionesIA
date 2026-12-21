@@ -55,11 +55,59 @@ export interface VaultPending {
   excerpt?: string;
 }
 
+interface VaultHolder {
+  name: string;
+  nit: string;
+}
+
 export interface VaultCitation {
   document: VaultDocument;
   page?: number;
   quote: string;
   simulation?: boolean;
+  holder?: VaultHolder;
+}
+
+const vaultHolderPattern = /(?:Razón social(?: de prueba)?|Contratista de prueba)\s*:?\s+(.{1,160}?)\s+NIT(?: del perfil de prueba)?\s*:?\s+([\d.]{6,18}(?:-\d)?)(?=\s|$)/i;
+
+function readVaultHolder(text: string): VaultHolder | undefined {
+  const fields = vaultHolderPattern.exec(text);
+  if (fields) return { name: fields[1].trim(), nit: fields[2] };
+}
+
+const evidenceLabels = [
+  [/\bRazón social de prueba\b/gi, 'Razón social'],
+  [/\bNIT del perfil de prueba\b/gi, 'NIT'],
+  [/\bContratista de prueba\b/gi, 'Razón social'],
+  [/\bCaso de prueba (?=[\w-]+-\d)/gi, 'Proceso '],
+  [/\bIdentificación del contrato simulado\b/gi, 'Identificación del contrato'],
+  [/\bContratante simulado\b/gi, 'Contratante'],
+  [/\bFecha de (inicio|terminación) simulada\b/gi, 'Fecha de $1'],
+  [/\bEstado simulado\b/gi, 'Estado'],
+  [/\bEjecución simulada\b/gi, 'Ejecución'],
+  [/\bObjeto contractual simulado\b/gi, 'Objeto contractual'],
+  [/\bTipo de contribuyente simulado\b/gi, 'Tipo de contribuyente'],
+  [/\bForma jurídica simulada\b/gi, 'Forma jurídica'],
+  [/\b(Municipio|Domicilio) de prueba\b/gi, '$1'],
+  [/\bActividad económica de ejemplo\b/gi, 'Actividad económica'],
+] as const;
+
+export function groupVaultEvidence(citations: VaultCitation[]) {
+  const sources = new Map<string, {
+    key: string; document: VaultDocument; page?: number; holder?: VaultHolder; excerpts: Set<string>;
+  }>();
+  for (const citation of citations) {
+    const { document, page, holder, quote, simulation } = citation;
+    const key = JSON.stringify([document.id, page]);
+    const source = sources.get(key) ?? { key, document, page, holder, excerpts: new Set<string>() };
+    source.holder ??= holder;
+    const excerpt = simulation
+      ? evidenceLabels.reduce((text, [label, display]) => text.replace(label, display), quote.replace(vaultHolderPattern, '')).trim()
+      : quote;
+    if (excerpt) source.excerpts.add(excerpt);
+    sources.set(key, source);
+  }
+  return [...sources.values()];
 }
 
 interface ReadDocument extends CompanyEvidence {
@@ -280,7 +328,9 @@ export function verifiedVaultCitations(raw: unknown, batch: Batch, documents: Re
       const document = documents[passage.document]?.document;
       if (!document || quote.length < 12 || !passage.text.includes(quote)) break;
       if (passage.simulation && row.simulation !== true) break;
-      matches.push({ document, page: passage.page, quote, simulation: row.simulation === true });
+      matches.push({
+        document, page: passage.page, quote, simulation: row.simulation === true, holder: readVaultHolder(passage.text),
+      });
     }
     if (matches.length === row.evidence.length) results.set(row.requirement_id, matches);
   }
