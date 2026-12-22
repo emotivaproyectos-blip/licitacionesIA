@@ -1249,8 +1249,15 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
 
   // Licitaciones pertenecientes a la plataforma y modalidad seleccionada (para contadores de KPIs y pestañas)
   // Licitaciones pertenecientes a la plataforma y modalidad seleccionada (para contadores de KPIs y pestañas)
+  const browsingSavedTenders = modalityFilter === 'saved';
+  const feedEvaluations = useMemo(() => {
+    if (tenderFeedSource === 'live' || browsingSavedTenders) return evaluatedTenders;
+    const capturedIds = new Set(rawTenders.map(t => t.id || t.secop_id || t.process_number));
+    return evaluatedTenders.filter(t => capturedIds.has(t.id || t.secop_id || t.process_number));
+  }, [tenderFeedSource, browsingSavedTenders, evaluatedTenders, rawTenders]);
+
   const platformTenders = useMemo(() => {
-    return evaluatedTenders.filter(t => {
+    return feedEvaluations.filter(t => {
       if (modalityFilter === 'saved') {
         return Boolean(
           (t.id && savedTenderIds.has(String(t.id))) ||
@@ -1269,11 +1276,11 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       }
       return true;
     });
-  }, [evaluatedTenders, platformFilter, modalityFilter, savedTenderIds]);
+  }, [feedEvaluations, platformFilter, modalityFilter, savedTenderIds]);
 
   // FILTRADO DINÁMICO REACCIONANDO A PESTAÑAS, MODALIDAD, PLATAFORMA Y SECTOR
   const filteredTenders: EvaluatedTender[] = useMemo(() => {
-    return evaluatedTenders.filter(t => {
+    return feedEvaluations.filter(t => {
       // 1. Filtro de licitaciones guardadas
       if (modalityFilter === 'saved') {
         const isSaved = Boolean(
@@ -1317,26 +1324,26 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       if (filterTab === 'low_match') return score < 50;
       return true;
     });
-  }, [evaluatedTenders, filterTab, platformFilter, modalityFilter, activeSector, savedTenderIds]);
+  }, [feedEvaluations, filterTab, platformFilter, modalityFilter, activeSector, savedTenderIds]);
 
   // Contadores reales para los botones de modalidad
   const modalityCounts = useMemo(() => {
     let minima = 0;
     let menor = 0;
     let licitacion = 0;
-    evaluatedTenders.forEach(t => {
+    feedEvaluations.forEach(t => {
       const text = `${t.contract_type || ''} ${t.modalidad_de_contratacion || ''}`.toLowerCase();
       if (t.is_minima_cuantia || text.includes('mínima') || text.includes('minima')) minima++;
       else if (text.includes('menor cuantía') || text.includes('menor cuantia') || text.includes('abreviada')) menor++;
       else if (text.includes('licitación') || text.includes('licitacion') || text.includes('pública') || text.includes('publica')) licitacion++;
     });
     return {
-      all: evaluatedTenders.length,
+      all: feedEvaluations.length,
       minimaCuantia: minima,
       menorCuantia: menor,
       licitacionPublica: licitacion
     };
-  }, [evaluatedTenders]);
+  }, [feedEvaluations]);
 
   // Lista ordenada de licitaciones según el selector de ordenamiento
   const sortedAndFilteredTenders = useMemo(() => {
@@ -1669,7 +1676,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
             </section>
           ) : linkedTenderMessage && <p role="status" className="text-sm text-slate-600 dark:text-slate-300">{linkedTenderMessage}</p>}
 
-          {!isLoadingTenders && tenderFeedSource === 'snapshot' && (
+          {!isLoadingTenders && !browsingSavedTenders && tenderFeedSource === 'snapshot' && (
             <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
               SECOP no está disponible. Mostramos la última captura real disponible. Los datos pueden estar desactualizados.
             </p>
@@ -1691,7 +1698,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
               <p className="text-sm font-bold text-[#0B1739] dark:text-slate-200">Consultando Convocatorias Activas en SECOP I & II...</p>
               <p className="text-xs text-[#64748B]">Filtrando exclusivamente procesos en presentación de ofertas</p>
             </div>
-          ) : tenderFeedSource === 'unavailable' ? (
+          ) : !browsingSavedTenders && tenderFeedSource === 'unavailable' ? (
             <div role="status" className="rounded-2xl border border-[#E4EAF3] bg-white p-12 text-center dark:border-slate-800 dark:bg-[#111827]">
               <p className="text-sm font-bold text-[#0B1739] dark:text-slate-200">SECOP no está disponible en este momento.</p>
               <p className="mt-1 text-xs text-[#64748B] dark:text-slate-400">No hay una captura disponible para mostrar.</p>
@@ -1802,7 +1809,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
               <Search className="w-10 h-10 mx-auto text-slate-300 dark:text-slate-600" />
               <div className="space-y-1">
                 <p className="text-sm font-bold text-[#0B1739] dark:text-slate-200">
-                  {tenderFeedSource === 'snapshot' ? 'No hay licitaciones activas en la captura para estos filtros' : 'No se encontraron licitaciones activas'}
+                  {!browsingSavedTenders && tenderFeedSource === 'snapshot' ? 'No hay licitaciones activas en la captura para estos filtros' : 'No se encontraron licitaciones activas'}
                 </p>
                 <p className="text-xs text-[#64748B]">Intenta ajustar tus términos de búsqueda o cambiar los filtros de modalidad</p>
               </div>
