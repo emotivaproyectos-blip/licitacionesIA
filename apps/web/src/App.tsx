@@ -335,6 +335,8 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [activeSector, setActiveSector] = useState<string>('todos');
   const [rawTenders, setRawTenders] = useState<TenderDTO[]>([]);
+  const [tenderFeedSource, setTenderFeedSource] = useState<'live' | 'snapshot' | 'unavailable'>('live');
+  const tenderRequest = useRef(0);
   const [isLoadingTenders, setIsLoadingTenders] = useState<boolean>(true);
   const [isSearchingLive, setIsSearchingLive] = useState<boolean>(false);
   const [lastSyncTime, setLastSyncTime] = useState<Date>(new Date());
@@ -712,19 +714,27 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     plat: 'all' | 'SECOP_I' | 'SECOP_II' = platformFilter,
     modality: ModalityOption = modalityFilter
   ) => {
+    const request = ++tenderRequest.current;
     if (!isBackground) setIsLoadingTenders(true);
     else setIsSearchingLive(true);
 
     try {
       const apiModality = modality === 'minima_cuantia' ? 'minima_cuantia' : 'all';
-      const data = await fetchLiveTenders(query, undefined, 35, plat, apiModality);
-      setRawTenders(data);
-      setLastSyncTime(new Date());
+      const { tenders, source } = await fetchLiveTenders(query, undefined, 35, plat, apiModality);
+      if (request !== tenderRequest.current) return;
+      setRawTenders(tenders);
+      setTenderFeedSource(source);
+      if (source === 'live') setLastSyncTime(new Date());
     } catch (err) {
+      if (request !== tenderRequest.current) return;
       console.error('Error cargando licitaciones activas:', err);
+      setRawTenders([]);
+      setTenderFeedSource('unavailable');
     } finally {
-      setIsLoadingTenders(false);
-      setIsSearchingLive(false);
+      if (request === tenderRequest.current) {
+        setIsLoadingTenders(false);
+        setIsSearchingLive(false);
+      }
     }
   }, [platformFilter, modalityFilter]);
 
@@ -1659,6 +1669,12 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
             </section>
           ) : linkedTenderMessage && <p role="status" className="text-sm text-slate-600 dark:text-slate-300">{linkedTenderMessage}</p>}
 
+          {!isLoadingTenders && tenderFeedSource === 'snapshot' && (
+            <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+              SECOP no está disponible. Mostramos la última captura real disponible. Los datos pueden estar desactualizados.
+            </p>
+          )}
+
           {/* BARRA DE RESULTADOS Y SELECTOR DE VISTA */}
           <ResultsControlBar
             totalResults={sortedAndFilteredTenders.length}
@@ -1674,6 +1690,18 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
               <Loader2 className="w-8 h-8 mx-auto text-[#0B5FFF] animate-spin" />
               <p className="text-sm font-bold text-[#0B1739] dark:text-slate-200">Consultando Convocatorias Activas en SECOP I & II...</p>
               <p className="text-xs text-[#64748B]">Filtrando exclusivamente procesos en presentación de ofertas</p>
+            </div>
+          ) : tenderFeedSource === 'unavailable' ? (
+            <div role="status" className="rounded-2xl border border-[#E4EAF3] bg-white p-12 text-center dark:border-slate-800 dark:bg-[#111827]">
+              <p className="text-sm font-bold text-[#0B1739] dark:text-slate-200">SECOP no está disponible en este momento.</p>
+              <p className="mt-1 text-xs text-[#64748B] dark:text-slate-400">No hay una captura disponible para mostrar.</p>
+              <button
+                type="button"
+                onClick={() => loadOfficialTenders(searchTerm.trim() || undefined)}
+                className="mt-4 rounded-xl bg-[#0B5FFF] px-4 py-2 text-xs font-semibold text-white hover:bg-[#084BD6]"
+              >
+                Reintentar
+              </button>
             </div>
           ) : sortedAndFilteredTenders.length > 0 ? (
             viewMode === 'grid' ? (
@@ -1773,7 +1801,9 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
             <div className="p-16 border border-dashed border-[#E4EAF3] dark:border-slate-800 rounded-2xl text-center space-y-4 bg-white dark:bg-[#111827]">
               <Search className="w-10 h-10 mx-auto text-slate-300 dark:text-slate-600" />
               <div className="space-y-1">
-                <p className="text-sm font-bold text-[#0B1739] dark:text-slate-200">No se encontraron licitaciones activas</p>
+                <p className="text-sm font-bold text-[#0B1739] dark:text-slate-200">
+                  {tenderFeedSource === 'snapshot' ? 'No hay licitaciones activas en la captura para estos filtros' : 'No se encontraron licitaciones activas'}
+                </p>
                 <p className="text-xs text-[#64748B]">Intenta ajustar tus términos de búsqueda o cambiar los filtros de modalidad</p>
               </div>
               <button

@@ -8,7 +8,7 @@
 
 - El listado conserva plataforma, departamento, búsqueda, límite y mínima cuantía. Todo el modo `minima_cuantia` consulta SECOP II. El modo `all` consulta ambas plataformas en paralelo y ordena primero los resultados de SECOP II, igual que el cliente de origen. `status` sigue aceptándose en la URL. Las fases y los estados activos siguen definidos por plataforma.
 - Los registros se normalizan con los campos del listado actual, incluidos COP, SMMLV, UNSPSC, fechas y enlaces. Los fallos de la fuente pueden abrir el circuito tras tres intentos consecutivos. Tras 45 segundos, una petición de sondeo verifica si se puede reanudar la consulta.
-- Si la fuente falla o devuelve una lista vacía, se usa la última captura disponible durante 24 horas. Con `REDIS_URL`, primero se puede recuperar la captura compartida de Rust y luego la captura `secop:latest_snapshot` del backend Python. El último respaldo es el mismo catálogo de ocho registros del cliente de origen. Las respuestas de respaldo se marcan con `requires_secop_verification`.
+- Si la fuente falla, se usa la última captura real disponible durante 24 horas. Las respuestas de la captura incluyen `X-SECOP-Data-Source: snapshot` y las filas se marcan con `requires_secop_verification`. Si no hay captura, la API devuelve HTTP `503` y `SECOP_UNAVAILABLE`. Una consulta exitosa sin coincidencias devuelve una lista vacía.
 - `SOCRATA_APP_TOKEN` es opcional y se envía a Datos Abiertos para SECOP II. `LICITIA_SECOP_SODA_ORIGIN` permite usar una fuente de prueba en `http://127.0.0.1`.
 
 ## Configuración de las rutas
@@ -30,7 +30,7 @@ docker stop licitia-redis-pilot
 
 La prueba arranca dos réplicas de Laravel Rust. Una réplica Rust lee `REDIS_URL` desde `.env`. La prueba comprueba CORS y gzip en ambas rutas, verifica que `secop/live` tiene su propia cuota compartida y que la segunda réplica puede servir respuestas en caché después de detener la fuente. También comprueba el contador local al perder acceso a Redis.
 
-En la ejecución con Redis 7.4.11 para Windows, las tres instancias admitieron exactamente 120 de 126 peticiones concurrentes del mismo cliente en `tenders` y las 6 restantes devolvieron `429`. Después de detener la fuente, Rust sirvió respuestas desde la caché compartida, la captura compartida y la captura previa escrita por FastAPI. Un arranque sin capturas recuperó el catálogo incorporado. Los 18 casos de contrato de ambas rutas coincidieron en respuesta JSON y código HTTP.
+En la ejecución con Redis 7.4.11 para Windows, las tres instancias admitieron exactamente 120 de 126 peticiones concurrentes del mismo cliente en `tenders` y las 6 restantes devolvieron `429`. Después de detener la fuente, Rust sirvió respuestas desde la caché compartida, la captura compartida y la captura previa escrita por FastAPI. Los 18 casos de contrato de ambas rutas coincidieron en respuesta JSON y código HTTP.
 
 ## Sincronización de SECOP
 

@@ -1,13 +1,36 @@
 use std::collections::BTreeMap;
 
-use laravel::axum::{Json, extract::RawQuery, response::{IntoResponse, Response}};
+use laravel::axum::{Json, extract::RawQuery, http::{HeaderName, HeaderValue, StatusCode}, response::{IntoResponse, Response}};
 use laravel::{http::layer, prelude::*};
+use serde::Serialize;
+use serde_json::json;
 use tower_http::compression::{CompressionLayer, predicate::SizeAbove};
 use url::form_urlencoded;
 
 use crate::core::{operator::RequireOperator, query::parse_limit, rate_limiter::RateLimiter};
 use super::feed_cache::{self, Feed};
 use super::{SecopSource, SecopTender, TenderQuery};
+
+pub(crate) const SECOP_DATA_SOURCE: HeaderName = HeaderName::from_static("x-secop-data-source");
+
+pub(crate) struct SecopUnavailable;
+
+impl IntoResponse for SecopUnavailable {
+    fn into_response(self) -> Response {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+            "code": "SECOP_UNAVAILABLE",
+            "detail": "SECOP no está disponible en este momento."
+        }))).into_response()
+    }
+}
+
+pub(crate) fn feed_response<T: Serialize>(data: T, from_snapshot: bool) -> Response {
+    let mut response = Json(data).into_response();
+    if from_snapshot {
+        response.headers_mut().insert(SECOP_DATA_SOURCE, HeaderValue::from_static("snapshot"));
+    }
+    response
+}
 
 pub fn routes(route: &mut Router, source: &SecopSource, use_redis: bool, operator_token: Option<String>) {
     let live_source = source.clone();
@@ -95,11 +118,14 @@ async fn live_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
         return Json(tenders).into_response();
     }
 
-    let tenders = source.fetch(&filters).await;
-    if let Some(key) = &cache_key {
-        feed_cache::put(&source.local_cache, key, &tenders, use_redis).await;
+    let feed = match source.fetch(&filters).await {
+        Ok(feed) => feed,
+        Err(error) => return error.into_response(),
+    };
+    if !feed.from_snapshot && let Some(key) = &cache_key {
+        feed_cache::put(&source.local_cache, key, &feed.rows, use_redis).await;
     }
-    Json(tenders).into_response()
+    feed_response(feed.rows, feed.from_snapshot)
 }
 
 async fn minima_tenders(source: &SecopSource, raw_query: &str) -> Response {
@@ -110,10 +136,12 @@ async fn minima_tenders(source: &SecopSource, raw_query: &str) -> Response {
         Ok(limit) => limit,
         Err(response) => return response,
     };
-    let tenders = source.fetch_minima(
+    match source.fetch_minima(
         limit,
         query.get("department").map(AsRef::as_ref),
         query.get("q").map(AsRef::as_ref),
-    ).await;
-    Json(tenders).into_response()
+    ).await {
+        Ok(feed) => feed_response(feed.rows, feed.from_snapshot),
+        Err(error) => error.into_response(),
+    }
 }

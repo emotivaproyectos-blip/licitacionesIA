@@ -64,7 +64,11 @@ fn main() -> ExitCode {
                 r"https?://(localhost|127\.0\.0\.1)(:[0-9]+)?",
             )];
             config.cors.credentials = true;
-            config.cors.exposed_headers.extend([laravel::axum::http::header::CONTENT_DISPOSITION, laravel::axum::http::header::ETAG]);
+            config.cors.exposed_headers.extend([
+                laravel::axum::http::header::CONTENT_DISPOSITION,
+                laravel::axum::http::header::ETAG,
+                modules::secop::SECOP_DATA_SOURCE,
+            ]);
             config.cors.methods = Allowed::only([
                 "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT",
             ]);

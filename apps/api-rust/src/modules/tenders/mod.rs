@@ -14,7 +14,7 @@ use url::form_urlencoded;
 
 use crate::core::{query::parse_limit, rate_limiter::RateLimiter};
 use super::secop::feed_cache::{self, Feed};
-use super::secop::{SecopSource, Tender, TenderQuery};
+use super::secop::{SecopSource, Tender, TenderQuery, feed_response};
 
 mod evaluate;
 mod matching;
@@ -88,7 +88,11 @@ async fn list_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
         return Json(tenders).into_response();
     }
 
-    let tenders: Vec<TenderResponse> = source.fetch(&filters).await
+    let feed = match source.fetch(&filters).await {
+        Ok(feed) => feed,
+        Err(error) => return error.into_response(),
+    };
+    let tenders: Vec<TenderResponse> = feed.rows
         .into_iter()
         .map(|record| record.tender)
         .filter(|tender| budget == 0.0 || budget.is_nan() || tender.budget_cop >= budget)
@@ -99,8 +103,8 @@ async fn list_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
             verdict: None,
         })
         .collect();
-    if let Some(key) = &cache_key {
+    if !feed.from_snapshot && let Some(key) = &cache_key {
         feed_cache::put(&source.local_cache, key, &tenders, use_redis).await;
     }
-    Json(tenders).into_response()
+    feed_response(tenders, feed.from_snapshot)
 }

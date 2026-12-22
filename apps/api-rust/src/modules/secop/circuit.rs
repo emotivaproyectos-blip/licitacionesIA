@@ -27,7 +27,6 @@ pub(super) struct Attempt(u64);
 
 pub(super) enum Outcome {
     Live,
-    Empty,
     Failed,
 }
 
@@ -67,7 +66,7 @@ impl Circuit {
         }
         match (&self.state, outcome) {
             (State::Closed | State::Probing(_), Outcome::Live) => self.close(),
-            (State::Closed, Outcome::Failed) | (State::Probing(_), Outcome::Failed | Outcome::Empty) => {
+            (State::Closed | State::Probing(_), Outcome::Failed) => {
                 self.failure_count += 1;
                 self.last_failure = Some(now);
                 if self.failure_count >= THRESHOLD || matches!(self.state, State::Probing(_)) {
@@ -141,7 +140,7 @@ mod tests {
         let probe = circuit.begin(after_recovery).unwrap();
         assert!(circuit.begin(after_recovery).is_none());
         assert_eq!(circuit.telemetry(after_recovery).state, "HALF_OPEN");
-        circuit.finish(probe, Outcome::Empty, after_recovery);
+        circuit.finish(probe, Outcome::Failed, after_recovery);
         assert!(circuit.begin(after_recovery).is_none());
         assert_eq!(circuit.telemetry(after_recovery).tripped_count, 2);
         let next_recovery = after_recovery + RECOVERY;

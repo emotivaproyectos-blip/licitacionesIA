@@ -155,22 +155,23 @@ def main():
             assert cache_hit.status_code == 200 and cache_hit.json() == primed.json()
             live_cache_hit = client.get(live_urls[1] + query)
             assert live_cache_hit.status_code == 200 and live_cache_hit.json() == live_primed.json()
-            cache_miss = client.get(urls[1] + "?q=uncached-after-shutdown&limit=6")
+            cache_miss = client.get(urls[1] + "?platform=SECOP_II&q=capacitaci%C3%B3n&limit=6")
             assert cache_miss.status_code == 200
+            assert cache_miss.headers["x-secop-data-source"] == "snapshot"
             snapshot = cache_miss.json()
             assert [row["id"] for row in snapshot] == [row["id"] for row in primed.json()[:6]]
             assert all(row["requires_secop_verification"] for row in snapshot)
+            no_matches = client.get(urls[1] + "?platform=SECOP_I&q=uncached-after-shutdown")
+            assert no_matches.status_code == 200 and no_matches.json() == []
+            assert no_matches.headers["x-secop-data-source"] == "snapshot"
             assert 0 < database.ttl("secop:rust_snapshot") <= 86_400
             print("Redis shared response and snapshot: replica B served A's cached rows and its marked snapshot", flush=True)
 
             new_port = free_port()
-            with service("Laravel Rust", binary, new_port, source_port, True):
-                catalog = client.get(origin(new_port) + PATH + "?platform=SECOP_I&q=seguro")
-                assert catalog.status_code == 200
-                rows = catalog.json()
-                assert [row["id"] for row in rows] == ["SECOP1.26-13-14788089"]
-                assert rows[0]["requires_secop_verification"]
-            print("Bundled catalog: SECOP I and keyword filters work on a cold start without the source", flush=True)
+            with service("Laravel Rust", binary, new_port, source_port, True, probe=PATH + "?limit=0"):
+                unavailable = client.get(origin(new_port) + PATH + "?platform=SECOP_I&q=seguro")
+                assert unavailable.status_code == 503 and unavailable.json()["code"] == "SECOP_UNAVAILABLE"
+            print("Cold start with an unavailable source and no snapshot returns HTTP 503", flush=True)
 
 
 if __name__ == "__main__":

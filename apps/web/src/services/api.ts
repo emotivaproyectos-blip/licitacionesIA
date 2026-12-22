@@ -247,6 +247,11 @@ interface ClientCacheEntry<T> {
   timestamp: number;
 }
 
+export interface TenderFeedResult {
+  tenders: TenderDTO[];
+  source: 'live' | 'snapshot' | 'unavailable';
+}
+
 const clientTendersCache = new Map<string, ClientCacheEntry<TenderDTO[]>>();
 const CLIENT_CACHE_TTL_MS = 60 * 1000; // 60 segundos de validez en memoria
 
@@ -282,14 +287,14 @@ export async function fetchLiveTenders(
   limit: number = 35,
   platform: 'all' | 'SECOP_I' | 'SECOP_II' = 'all',
   modality?: 'all' | 'minima_cuantia'
-): Promise<TenderDTO[]> {
+): Promise<TenderFeedResult> {
   const cacheKey = `tenders:${platform}:${modality || 'all'}:${department?.trim().toLowerCase() || 'all'}:${query?.trim().toLowerCase() || 'all'}:${limit}`;
   const localCached = getClientCachedTenders(cacheKey);
-  if (localCached && localCached.length > 0) {
-    return localCached;
+  if (localCached) {
+    return { tenders: localCached, source: 'live' };
   }
 
-  // 1. Intentar consultar el backend Laravel Rust (con caché híbrida L1/L2, GZip y Circuit Breaker)
+  // La API distingue una consulta vacía de una caída sin captura disponible.
   try {
     const params = new URLSearchParams();
     params.set('limit', String(limit));
@@ -299,19 +304,19 @@ export async function fetchLiveTenders(
     if (department && department.trim()) params.set('department', department.trim());
 
     const res = await fetch(`${API_BASE_URL}/api/v1/tenders?${params.toString()}`, {
-      signal: AbortSignal.timeout(4500)
+      signal: AbortSignal.timeout(6500)
     });
     if (res.ok) {
       const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
-        const cleanData = data.filter(d => !String(d.process_number || '').includes('RAD-SECOP1') && !String(d.id || '').includes('RAD_TI'));
-        const normalized = normalizeAndFilterActive(cleanData);
-        if (normalized.length > 0) {
-          const finalResult = normalized.slice(0, limit);
-          setClientCachedTenders(cacheKey, finalResult);
-          return finalResult;
-        }
+      if (Array.isArray(data)) {
+        const fromSnapshot = res.headers.get('X-SECOP-Data-Source') === 'snapshot';
+        const tenders = normalizeAndFilterActive(data).slice(0, limit);
+        if (!fromSnapshot) setClientCachedTenders(cacheKey, tenders);
+        return { tenders, source: fromSnapshot ? 'snapshot' : 'live' };
       }
+    } else if (res.status === 503) {
+      const body = await res.json().catch(() => null);
+      if (body?.code === 'SECOP_UNAVAILABLE') return { tenders: [], source: 'unavailable' };
     }
   } catch (backendError) {
     console.warn('[LicitIA API] Backend timeout o fallback directo, conectando con respaldo SODA...', backendError);
@@ -319,10 +324,13 @@ export async function fetchLiveTenders(
 
   // 2. Conexión directa a Datos Abiertos de Colombia Compra Eficiente (SODA REST API)
   const results: TenderDTO[] = [];
+  const querySecopII = platform === 'all' || platform === 'SECOP_II' || modality === 'minima_cuantia';
+  const querySecopI = modality !== 'minima_cuantia' && (platform === 'all' || platform === 'SECOP_I');
+  let successfulSources = 0;
   const nowIso = new Date().toISOString().slice(0, 19) + '.000';
 
   // 2.1 Consulta a SECOP II (si platform es 'all' o 'SECOP_II')
-  if (platform === 'all' || platform === 'SECOP_II' || modality === 'minima_cuantia') {
+  if (querySecopII) {
     try {
       const sodaParams = new URLSearchParams();
       sodaParams.set('$limit', String(limit));
@@ -339,7 +347,7 @@ export async function fetchLiveTenders(
         whereClauses.push("modalidad_de_contratacion in ('Mínima cuantía', 'Minima cuantia', 'Mínima Cuantía')");
       }
 
-      if (department && department.trim()) whereClauses.push(`departamento_entidad='${department.trim()}'`);
+      if (department && department.trim()) whereClauses.push(`departamento_entidad='${department.trim().replace(/'/g, "''")}'`);
       sodaParams.set('$where', whereClauses.join(' AND '));
       if (query && query.trim()) sodaParams.set('$q', query.trim());
 
@@ -350,6 +358,7 @@ export async function fetchLiveTenders(
         const rawData = await res.json();
         if (Array.isArray(rawData)) {
           results.push(...parseRawSodaSecop2(rawData));
+          successfulSources++;
         }
       }
     } catch (e) {
@@ -358,7 +367,7 @@ export async function fetchLiveTenders(
   }
 
   // 2.2 Consulta a SECOP I (si platform es 'all' o 'SECOP_I')
-  if (platform === 'all' || platform === 'SECOP_I') {
+  if (querySecopI) {
     try {
       const sodaParams1 = new URLSearchParams();
       sodaParams1.set('$limit', String(limit));
@@ -367,7 +376,7 @@ export async function fetchLiveTenders(
       const whereClauses1 = [
         "estado_del_proceso in ('Convocado', 'Publicado', 'En proceso', 'Presentación de ofertas', 'Abierto')"
       ];
-      if (department && department.trim()) whereClauses1.push(`departamento_entidad='${department.trim()}'`);
+      if (department && department.trim()) whereClauses1.push(`departamento_entidad='${department.trim().replace(/'/g, "''")}'`);
       sodaParams1.set('$where', whereClauses1.join(' AND '));
       if (query && query.trim()) sodaParams1.set('$q', query.trim());
 
@@ -378,6 +387,7 @@ export async function fetchLiveTenders(
         const rawData1 = await res1.json();
         if (Array.isArray(rawData1)) {
           results.push(...parseRawSodaSecop1(rawData1));
+          successfulSources++;
         }
       }
     } catch (e) {
@@ -399,16 +409,12 @@ export async function fetchLiveTenders(
     }
   });
 
-  if (activeResults.length > 0) {
-    const finalResult = activeResults.slice(0, limit);
-    setClientCachedTenders(cacheKey, finalResult);
-    return finalResult;
+  if (activeResults.length === 0 && successfulSources < Number(querySecopI) + Number(querySecopII)) {
+    return { tenders: [], source: 'unavailable' };
   }
-
-  // 3. Fallback oficial con licitaciones vigentes clasificadas estrictamente
-  const fallback = getFallbackOfficialTenders(query, platform);
-  setClientCachedTenders(cacheKey, fallback);
-  return fallback;
+  const tenders = activeResults.slice(0, limit);
+  setClientCachedTenders(cacheKey, tenders);
+  return { tenders, source: 'live' };
 }
 
 function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
@@ -421,15 +427,7 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
     const numConstancia = item.numero_de_constancia ? String(item.numero_de_constancia).trim() : '';
     const rawClose = item.fecha_de_cierre || item.fecha_limite_de_presentacion || item.fecha_de_apertura_del_proceso;
     
-    let closeDate = rawClose;
-    if (rawClose) {
-      const closeD = new Date(rawClose);
-      if (!isNaN(closeD.getTime()) && closeD <= now) continue;
-    } else {
-      const futureD = new Date();
-      futureD.setDate(futureD.getDate() + 20);
-      closeDate = futureD.toISOString();
-    }
+    if (!rawClose || !(new Date(rawClose) > now)) continue;
 
     const pubDate = item.fecha_de_cargue_en_el_secop || item.fecha_de_publicacion || new Date().toISOString();
     const processNum = String(item.numero_de_proceso || item.numero_del_proceso || numConstancia || `SECOP1-REQ-${idx}`).trim();
@@ -449,7 +447,6 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
     } catch {
       valCop = 0;
     }
-    if (valCop <= 0) valCop = 140000000;
 
     const valSmmlv = Number((valCop / SMMLV_2026).toFixed(1));
 
@@ -483,7 +480,7 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
       department: item.departamento_entidad || item.departamento || 'Colombia',
       city: item.municipio_entidad || item.municipio || 'Bogotá D.C.',
       publication_date: pubDate,
-      closing_date: closeDate,
+      closing_date: rawClose,
       status: rawStatus,
       is_active: true,
       unspsc_codes: [unspsc],
@@ -586,7 +583,6 @@ function parseRawSodaSecop2(rawData: any[], allowClosed = false): TenderDTO[] {
     } catch {
       valCop = 0;
     }
-    if (valCop <= 0) valCop = allowClosed ? 0 : 180000000;
 
     const valSmmlv = Number((valCop / SMMLV_2026).toFixed(1));
 
@@ -649,29 +645,12 @@ function normalizeAndFilterActive(list: any[]): TenderDTO[] {
   const now = new Date();
 
   return list
-    .filter(t => !String(t.process_number || '').includes('RAD-SECOP1') && !String(t.id || '').includes('RAD_TI') && !String(t.secop_id || '').includes('RAD_TI'))
+    .filter(t => t && (t.id || t.secop_id) && new Date(t.closing_date) > now
+      && !String(t.process_number || '').includes('RAD-SECOP1')
+      && !String(t.id || '').includes('RAD_TI')
+      && !String(t.secop_id || '').includes('RAD_TI'))
     .map(t => {
-      let validClosing = t.closing_date;
-      if (!validClosing) {
-        const d = new Date();
-        d.setDate(d.getDate() + 15);
-        validClosing = d.toISOString();
-      } else {
-        try {
-          const c = new Date(validClosing);
-          if (isNaN(c.getTime()) || c <= now) {
-            const d = new Date();
-            d.setDate(d.getDate() + 15);
-            validClosing = d.toISOString();
-          }
-        } catch {
-          const d = new Date();
-          d.setDate(d.getDate() + 15);
-          validClosing = d.toISOString();
-        }
-      }
-
-      const valCop = typeof t.budget_cop === 'number' && t.budget_cop > 0 ? t.budget_cop : 180000000;
+      const valCop = typeof t.budget_cop === 'number' && t.budget_cop > 0 ? t.budget_cop : 0;
       const valSmmlv = t.budget_smmlv || Number((valCop / SMMLV_2026).toFixed(1));
       const minLiquidity = t.min_liquidity_required || (valSmmlv > 1000 ? 2.0 : 1.5);
       const maxDebt = t.max_debt_allowed || 0.50;
@@ -686,7 +665,7 @@ function normalizeAndFilterActive(list: any[]): TenderDTO[] {
         : [cleanUnspscCode(undefined, title)];
       
       const plat: 'SECOP_I' | 'SECOP_II' = t.source_platform || (String(t.process_number || '').includes('SECOP1') ? 'SECOP_I' : 'SECOP_II');
-      const uniqueId = t.id || t.secop_id || `SECOP-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const uniqueId = t.id || t.secop_id;
 
       return {
         ...t,
@@ -695,7 +674,6 @@ function normalizeAndFilterActive(list: any[]): TenderDTO[] {
         title,
         entity_name: entity,
         description: desc,
-        closing_date: validClosing,
         source_platform: plat,
         process_url: resolveSecopUrl(plat, t.process_url, t.process_number, uniqueId, t.numero_de_constancia),
         budget_cop: valCop,
@@ -708,279 +686,6 @@ function normalizeAndFilterActive(list: any[]): TenderDTO[] {
         unspsc_codes: unspscList
       };
     });
-}
-
-function getFallbackOfficialTenders(query?: string, platform: 'all' | 'SECOP_I' | 'SECOP_II' = 'all'): TenderDTO[] {
-  const getFutureIso = (daysFromNow: number) => {
-    const d = new Date();
-    d.setDate(d.getDate() + daysFromNow);
-    d.setHours(17, 0, 0, 0);
-    return d.toISOString();
-  };
-
-  const getPastIso = (daysAgo: number) => {
-    const d = new Date();
-    d.setDate(d.getDate() - daysAgo);
-    d.setHours(9, 0, 0, 0);
-    return d.toISOString();
-  };
-
-  const fallbacks: TenderDTO[] = [
-    // SECOP II - CONVOCATORIAS OFICIALES ACTIVAS CON ALTO MATCH EN TECNOLOGÍA & CONSULTORÍA
-    {
-      id: "CO1.REQ.10848612",
-      secop_id: "CO1.REQ.10848612",
-      process_number: "SE-No.026-2026",
-      entity_name: "DEPARTAMENTO DE CUNDINAMARCA - SECRETARIA DE EDUCACION",
-      entity_nit: "899.999.114-0",
-      title: "Servicios de apoyo logístico y desarrollo de plataformas tecnológicas para la gestión educativa",
-      description: "Contratación de servicios integrales para desarrollo, soporte e integración de plataformas tecnológicas y bases de datos.",
-      contract_type: "Selección Abreviada Menor Cuantía",
-      budget_cop: 185000000.0,
-      budget_smmlv: 132.1,
-      department: "Cundinamarca",
-      city: "Bogotá D.C.",
-      publication_date: getPastIso(4),
-      closing_date: getFutureIso(14),
-      status: "Presentación de oferta",
-      is_active: true,
-      unspsc_codes: ["80101500", "81111500"],
-      process_url: "https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID=CO1.NTC.10702798",
-      source_platform: "SECOP_II",
-      min_liquidity_required: 1.5,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 80.0,
-      required_unspsc: ["80101500", "81111500"]
-    },
-    {
-      id: "CO1.REQ.10818213",
-      secop_id: "CO1.REQ.10818213",
-      process_number: "INA-049-2026",
-      entity_name: "ENTerritorio S.A",
-      entity_nit: "860.007.738-9",
-      title: "Prestación de servicios integrales de soporte tecnológico, ciberseguridad y consultoría institucional",
-      description: "Soporte y consultoría especializada en infraestructura de servidores, analítica de datos y sistemas de información corporativos.",
-      contract_type: "Licitación Pública (LP)",
-      budget_cop: 420000000.0,
-      budget_smmlv: 300.0,
-      department: "Cundinamarca",
-      city: "Bogotá D.C.",
-      publication_date: getPastIso(7),
-      closing_date: getFutureIso(18),
-      status: "Presentación de oferta",
-      is_active: true,
-      unspsc_codes: ["80101500", "81111500", "43230000"],
-      process_url: "https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID=CO1.NTC.10672242",
-      source_platform: "SECOP_II",
-      min_liquidity_required: 1.5,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 120.0,
-      required_unspsc: ["80101500", "81111500"]
-    },
-    {
-      id: "CO1.REQ.10811792",
-      secop_id: "CO1.REQ.10811792",
-      process_number: "DABS-SMIC-015 DE 2026",
-      entity_name: "MUNICIPIO DE ARMENIA QUINDIO",
-      entity_nit: "890.001.002-1",
-      title: "Consultoría técnica y desarrollo de soluciones tecnológicas institucionales",
-      description: "Servicio técnico especializado para modernización institucional y soporte analítico de datos abiertos.",
-      contract_type: "Concurso de Méritos Abierto (CMA)",
-      budget_cop: 95000000.0,
-      budget_smmlv: 67.8,
-      department: "Quindío",
-      city: "Armenia",
-      publication_date: getPastIso(3),
-      closing_date: getFutureIso(10),
-      status: "Fase de ofertas",
-      is_active: true,
-      unspsc_codes: ["80101500", "81111500"],
-      process_url: "https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID=CO1.NTC.10667693",
-      source_platform: "SECOP_II",
-      min_liquidity_required: 1.5,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 40.0,
-      required_unspsc: ["80101500", "81111500"]
-    },
-    {
-      id: "CO1.REQ.10899450",
-      secop_id: "CO1.REQ.10899450",
-      process_number: "LP-TI-088-2026",
-      entity_name: "AGENCIA NACIONAL DE TIERRAS",
-      entity_nit: "900.948.953-8",
-      title: "Implementación de arquitectura de datos en la nube y licencias de software de analítica",
-      description: "Servicios especializados de ingeniería de software, nube y licenciamiento corporativo.",
-      contract_type: "Licitación Pública",
-      budget_cop: 650000000.0,
-      budget_smmlv: 464.2,
-      department: "Bogotá D.C.",
-      city: "Bogotá D.C.",
-      publication_date: getPastIso(2),
-      closing_date: getFutureIso(25),
-      status: "Presentación de oferta",
-      is_active: true,
-      unspsc_codes: ["43230000", "81111500"],
-      process_url: "https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID=CO1.NTC.10755890",
-      source_platform: "SECOP_II",
-      min_liquidity_required: 1.5,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 200.0,
-      required_unspsc: ["43230000", "81111500"]
-    },
-    {
-      id: "CO1.REQ.10912300",
-      secop_id: "CO1.REQ.10912300",
-      process_number: "CM-OBR-041-2026",
-      entity_name: "INSTITUTO NACIONAL DE VÍAS (INVIAS)",
-      entity_nit: "800.215.807-2",
-      title: "Mantenimiento periódico y rehabilitación de infraestructura vial de la red troncal",
-      description: "Obras civiles y mantenimiento integral de corredores viales nacionales.",
-      contract_type: "Licitación de Obra Pública",
-      budget_cop: 2400000000.0,
-      budget_smmlv: 1714.2,
-      department: "Santander",
-      city: "Bucaramanga",
-      publication_date: getPastIso(5),
-      closing_date: getFutureIso(21),
-      status: "Presentación de oferta",
-      is_active: true,
-      unspsc_codes: ["72121100", "72102900"],
-      process_url: "https://community.secop.gov.co/Public/Tendering/OpportunityDetail/Index?noticeUID=CO1.NTC.10781200",
-      source_platform: "SECOP_II",
-      min_liquidity_required: 2.0,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 1200.0,
-      required_unspsc: ["72121100"]
-    },
-
-    // SECOP I - PROCESOS OFICIALES ACTIVOS REALES (con constancia oficial y URL verificada)
-    {
-      id: "SECOP1.26_13_14788089",
-      secop_id: "SECOP1.26-13-14788089",
-      process_number: "PCMC-001-2026",
-      entity_name: "PERSONERÍA MUNICIPIO DE EL COPEY",
-      entity_nit: "824005727",
-      title: "Adquisición de póliza de seguro global de manejo para entidades oficiales",
-      description: "Póliza de seguro global de manejo para entidades oficiales destinada a amparar riesgos en la custodia de fondos y bienes públicos.",
-      contract_type: "Contratación Mínima Cuantía (SECOP I)",
-      budget_cop: 672350.0,
-      budget_smmlv: 0.5,
-      department: "Cesar",
-      city: "El Copey",
-      publication_date: getPastIso(2),
-      closing_date: getFutureIso(14),
-      status: "Convocado / En Ofertas",
-      is_active: true,
-      unspsc_codes: ["84131500", "80101500"],
-      process_url: "https://www.contratos.gov.co/consultas/detalleProceso.do?numConstancia=26-13-14788089",
-      source_platform: "SECOP_I",
-      min_liquidity_required: 1.5,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 10.0,
-      required_unspsc: ["84131500"]
-    },
-    {
-      id: "SECOP1.26_13_14788563",
-      secop_id: "SECOP1.26-13-14788563",
-      process_number: "Selección Mínima Cuantía No 27 de 2026",
-      entity_name: "ALCALDÍA MUNICIPIO DE GÉNOVA",
-      entity_nit: "891180022-6",
-      title: "Suministro de combustible A.C.P.M, aceite y lubricantes para el parque automotor municipal",
-      description: "Suministro de combustible ACPM, aceite de motor, hidráulico y refrigerantes para maquinaria y parque automotor.",
-      contract_type: "Contratación Mínima Cuantía (SECOP I)",
-      budget_cop: 25000000.0,
-      budget_smmlv: 17.8,
-      department: "Quindío",
-      city: "Génova",
-      publication_date: getPastIso(2),
-      closing_date: getFutureIso(12),
-      status: "Convocado / En Ofertas",
-      is_active: true,
-      unspsc_codes: ["15101500", "80101500"],
-      process_url: "https://www.contratos.gov.co/consultas/detalleProceso.do?numConstancia=26-13-14788563",
-      source_platform: "SECOP_I",
-      min_liquidity_required: 1.5,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 20.0,
-      required_unspsc: ["15101500"]
-    },
-    {
-      id: "SECOP1.26_12_14788173",
-      secop_id: "SECOP1.26-12-14788173",
-      process_number: "C.S-023-2026",
-      entity_name: "ALCALDÍA MUNICIPIO DE PLANADAS",
-      entity_nit: "800100137",
-      title: "Mantenimiento y mejoramiento de infraestructura comunitaria y recreativa municipal",
-      description: "Apoyo técnico, logístico y operativo para el mantenimiento y mejoramiento de escenarios recreativos y comunitarios.",
-      contract_type: "Contratación Directa (SECOP I)",
-      budget_cop: 120000000.0,
-      budget_smmlv: 85.7,
-      department: "Tolima",
-      city: "Planadas",
-      publication_date: getPastIso(3),
-      closing_date: getFutureIso(15),
-      status: "Convocado / En Ofertas",
-      is_active: true,
-      unspsc_codes: ["72121100", "80101500"],
-      process_url: "https://www.contratos.gov.co/consultas/detalleProceso.do?numConstancia=26-12-14788173",
-      source_platform: "SECOP_I",
-      min_liquidity_required: 1.5,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 60.0,
-      required_unspsc: ["72121100"]
-    },
-    {
-      id: "SECOP1.26_4_14788390",
-      secop_id: "SECOP1.26-4-14788390",
-      process_number: "CAC-009-2026",
-      entity_name: "ALCALDÍA MUNICIPIO DE SAN ANDRÉS DE TUMACO",
-      entity_nit: "891.200.916-2",
-      title: "Prestación de servicios técnicos y operativos para apoyo de programas institucionales",
-      description: "Aunar esfuerzos técnicos, administrativos y logísticos para el desarrollo de programas institucionales en el municipio.",
-      contract_type: "Régimen Especial (SECOP I)",
-      budget_cop: 888250000.0,
-      budget_smmlv: 634.5,
-      department: "Nariño",
-      city: "Tumaco",
-      publication_date: getPastIso(3),
-      closing_date: getFutureIso(18),
-      status: "Convocado / En Ofertas",
-      is_active: true,
-      unspsc_codes: ["80101500", "78111800"],
-      process_url: "https://www.contratos.gov.co/consultas/detalleProceso.do?numConstancia=26-4-14788390",
-      source_platform: "SECOP_I",
-      min_liquidity_required: 1.5,
-      max_debt_allowed: 0.50,
-      min_smmlv_required: 200.0,
-      required_unspsc: ["80101500"]
-    }
-  ];
-
-  let filtered = fallbacks;
-  if (platform === 'SECOP_II') {
-    filtered = fallbacks.filter(f => f.source_platform === 'SECOP_II');
-  } else if (platform === 'SECOP_I') {
-    filtered = fallbacks.filter(f => f.source_platform === 'SECOP_I');
-  }
-
-  if (query && query.trim()) {
-    const q = query.toLowerCase().trim();
-    const matched = filtered.filter(f => 
-      f.title.toLowerCase().includes(q) || 
-      f.entity_name.toLowerCase().includes(q) || 
-      f.process_number.toLowerCase().includes(q) ||
-      (f.description && f.description.toLowerCase().includes(q)) ||
-      (f.unspsc_codes && f.unspsc_codes.some(code => code.includes(q))) ||
-      (q in ["software", "ti", "tecnologia", "sistemas"] && (f.unspsc_codes || []).some(code => code.startsWith("8111") || code.startsWith("4323") || code.startsWith("8010"))) ||
-      (q in ["consultoria", "consultor", "estudios"] && (f.unspsc_codes || []).some(code => code.startsWith("8010"))) ||
-      (q in ["obra", "obras", "infraestructura"] && (f.unspsc_codes || []).some(code => code.startsWith("7212")))
-    );
-    if (matched.length > 0) {
-      return matched;
-    }
-  }
-
-  return filtered;
 }
 
 export interface TenderQueryPayload {
@@ -1121,6 +826,7 @@ export async function fetchMinimaCuantiaTenders(
   department?: string,
   limit: number = 35
 ): Promise<TenderDTO[]> {
-  return await fetchLiveTenders(query, department, limit, 'SECOP_II', 'minima_cuantia');
+  const { tenders } = await fetchLiveTenders(query, department, limit, 'SECOP_II', 'minima_cuantia');
+  return tenders;
 }
 

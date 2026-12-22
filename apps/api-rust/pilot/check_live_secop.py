@@ -3,14 +3,13 @@
 import argparse
 import base64
 from datetime import datetime
-import json
 import os
 from pathlib import Path
 import tempfile
 
 import httpx
 
-from compare import HERE, HOST, LIVE_PATH, MINIMA_PATH, PATH, free_port, origin, server
+from compare import HOST, LIVE_PATH, MINIMA_PATH, PATH, free_port, origin, server
 
 
 DATASETS = {
@@ -20,12 +19,13 @@ DATASETS = {
 MINIMA_MODALITIES = {"Mínima cuantía", "Minima cuantia", "Mínima Cuantía"}
 
 
-def live_rows(client, url, params, catalog_ids, minima):
+def live_rows(client, url, params, minima):
     for _ in range(3 if minima else 1):
         response = client.get(url, params=params)
         response.raise_for_status()
         rows = response.json()
-        if rows and not any(row["secop_id"] in catalog_ids for row in rows):
+        assert response.headers.get("x-secop-data-source") != "snapshot", "Expected live SECOP data"
+        if rows:
             break
     return response, rows
 
@@ -38,8 +38,6 @@ def main():
     parser.add_argument("--search", help="Full-text search to send to SECOP")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    catalog = HERE.parent / "src/modules/secop/fallback_tenders.json"
-    catalog_ids = {row["secop_id"] for row in json.loads(catalog.read_text(encoding="utf-8"))}
     port = free_port()
     app_key = "base64:" + base64.b64encode(os.urandom(32)).decode("ascii")
     minima = args.path == MINIMA_PATH
@@ -59,10 +57,9 @@ def main():
                 params["department"] = args.department
             if args.search:
                 params["q"] = args.search
-            response, result = live_rows(client, origin(port) + args.path, params, catalog_ids, minima)
+            response, result = live_rows(client, origin(port) + args.path, params, minima)
             ids = {row["secop_id"] for row in result}
             assert 1 <= len(result) <= 2 and all(row["source_platform"] == platform for row in result), result
-            assert ids.isdisjoint(catalog_ids), f"{platform}: received the bundled catalog instead of live data"
             if args.path in (LIVE_PATH, MINIMA_PATH):
                 for row in result:
                     assert row["id"] == row["secop_id"]

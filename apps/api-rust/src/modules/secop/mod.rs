@@ -24,6 +24,7 @@ mod tracking;
 
 use circuit::{CALL_TIMEOUT_MILLIS, Circuit, Outcome};
 pub use routes::routes;
+pub(crate) use routes::{SECOP_DATA_SOURCE, SecopUnavailable, feed_response};
 
 const SODA_ORIGIN: &str = "https://www.datos.gov.co";
 const SECOP_I_DATASET: &str = "/resource/f789-7hwg.json";
@@ -94,6 +95,11 @@ pub struct TenderQuery<'a> {
     pub minima_cuantia: bool,
 }
 
+pub(crate) struct TenderFeed {
+    pub rows: Vec<SecopTender>,
+    pub from_snapshot: bool,
+}
+
 impl SecopSource {
     pub fn from_environment(env: &Env, shared_redis: bool, local_cache: LocalCache) -> Result<Self, Box<dyn Error>> {
         let override_origin = env.get::<String>("LICITIA_SECOP_SODA_ORIGIN");
@@ -131,21 +137,22 @@ impl SecopSource {
         self.circuit().reset();
     }
 
-    pub async fn fetch(&self, query: &TenderQuery<'_>) -> Vec<SecopTender> {
+    pub(crate) async fn fetch(&self, query: &TenderQuery<'_>) -> Result<TenderFeed, SecopUnavailable> {
         if query.limit == 0 {
-            return Vec::new();
+            return Ok(TenderFeed { rows: Vec::new(), from_snapshot: false });
         }
         if let Some(rows) = self.fetch_live(query).await {
-            // The legacy minimum-amount feed leaves the general snapshot alone.
-            if !query.minima_cuantia {
-                fallback::remember(&self.local_cache, &rows, self.shared_redis).await;
+            if !rows.is_empty() {
+                fallback::remember(&self.local_cache, &rows, self.shared_redis, query.minima_cuantia).await;
             }
-            return rows;
+            return Ok(TenderFeed { rows, from_snapshot: false });
         }
-        fallback::recover(&self.local_cache, query, self.shared_redis).await
+        let rows = fallback::recover(&self.local_cache, query, self.shared_redis).await
+            .ok_or(SecopUnavailable)?;
+        Ok(TenderFeed { rows, from_snapshot: true })
     }
 
-    async fn fetch_minima(&self, limit: i64, department: Option<&str>, search: Option<&str>) -> Vec<SecopTender> {
+    async fn fetch_minima(&self, limit: i64, department: Option<&str>, search: Option<&str>) -> Result<TenderFeed, SecopUnavailable> {
         let query = TenderQuery {
             limit,
             department,
@@ -153,17 +160,13 @@ impl SecopSource {
             platform: "SECOP_II",
             minima_cuantia: true,
         };
-        if limit == 0 {
-            // An empty response from SODA uses the legacy route's usual fallback.
-            return fallback::recover(&self.local_cache, &query, self.shared_redis).await;
-        }
         self.fetch(&query).await
     }
 
-    async fn find_process(&self, process_number: &str) -> Option<Tender> {
+    async fn find_process(&self, process_number: &str) -> Result<(Option<Tender>, bool), SecopUnavailable> {
         let search = process_number.trim();
         if search.is_empty() {
-            return None;
+            return Ok((None, false));
         }
         let reference = search.to_lowercase();
         let lookup = TenderQuery {
@@ -175,25 +178,24 @@ impl SecopSource {
         };
 
         // SODA searches all text columns. A mention in another process is insufficient.
-        if let Some(mut rows) = self.fetch_live(&lookup).await
-            && let Some(index) = rows.iter().position(|row| row.tender.matches_process(&reference))
-        {
-            fallback::remember(&self.local_cache, &rows, self.shared_redis).await;
-            return Some(rows.swap_remove(index).tender);
+        if let Some(mut rows) = self.fetch_live(&lookup).await {
+            if let Some(index) = rows.iter().position(|row| row.tender.matches_process(&reference)) {
+                fallback::remember(&self.local_cache, &rows, self.shared_redis, false).await;
+                return Ok((Some(rows.swap_remove(index).tender), false));
+            }
+            return Ok((None, false));
         }
-        fallback::find_process(&self.local_cache, &reference, self.shared_redis).await
+        let record = fallback::find_process(&self.local_cache, &reference, self.shared_redis)
+            .await.ok_or(SecopUnavailable)?;
+        Ok((record, true))
     }
 
     async fn fetch_live(&self, query: &TenderQuery<'_>) -> Option<Vec<SecopTender>> {
         let attempt = self.circuit().begin(Instant::now())?;
         let live = self.fetch_sources(query, ZonedDateTime::now().datetime()).await;
-        let outcome = match &live {
-            Some(rows) if rows.is_empty() => Outcome::Empty,
-            Some(_) => Outcome::Live,
-            None => Outcome::Failed,
-        };
+        let outcome = if live.is_some() { Outcome::Live } else { Outcome::Failed };
         self.circuit().finish(attempt, outcome, Instant::now());
-        live.filter(|rows| !rows.is_empty())
+        live
     }
 
     async fn fetch_sources(&self, query: &TenderQuery<'_>, now: DateTime) -> Option<Vec<SecopTender>> {
@@ -208,8 +210,8 @@ impl SecopSource {
                 );
                 match (second, first) {
                     (Some(mut second), Some(first)) => { second.extend(first); second }
-                    (Some(rows), None) | (None, Some(rows)) => rows,
-                    (None, None) => return None,
+                    (Some(rows), None) | (None, Some(rows)) if !rows.is_empty() => rows,
+                    _ => return None,
                 }
             }
         };

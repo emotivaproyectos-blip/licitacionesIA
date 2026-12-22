@@ -17,7 +17,7 @@ La aplicación está compuesta por:
 
 ### Consulta de oportunidades
 
-La plataforma permite consultar procesos activos de SECOP I y SECOP II, con filtros por plataforma, departamento, palabra clave, presupuesto, estado y modalidad. El cliente web usa la API propia y, si esta no responde, puede consultar Datos Abiertos directamente y usar datos de respaldo para mantener la experiencia disponible.
+La plataforma permite consultar procesos activos de SECOP I y SECOP II, con filtros por plataforma, departamento, palabra clave, presupuesto, estado y modalidad. Si SECOP falla, la app muestra la última captura real disponible con un aviso de que puede estar desactualizada. Si no hay una captura, informa que SECOP no está disponible. Si el navegador no logra conectarse a la API de LicitIA, puede consultar Datos Abiertos directamente.
 
 ### Perfil de empresa y RUP
 

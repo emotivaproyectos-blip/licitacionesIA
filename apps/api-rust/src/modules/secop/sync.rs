@@ -4,7 +4,7 @@ use serde_json::json;
 use url::form_urlencoded;
 
 use crate::core::query::parse_limit;
-use super::{SecopSource, TenderQuery, feed_cache};
+use super::{SecopSource, SecopUnavailable, TenderQuery, feed_cache};
 
 pub(super) async fn run(source: &SecopSource, raw_query: &str, use_redis: bool) -> Response {
     let limit = match sync_limit(raw_query) {
@@ -17,19 +17,23 @@ pub(super) async fn run(source: &SecopSource, raw_query: &str, use_redis: bool) 
         return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
     }
 
-    let tenders = source.fetch(&TenderQuery {
+    let feed = source.fetch(&TenderQuery {
         limit,
         department: None,
         search: None,
         platform: "all",
         minima_cuantia: false,
     }).await;
+    let Ok(feed) = feed else { return SecopUnavailable.into_response() };
+    if feed.from_snapshot {
+        return SecopUnavailable.into_response();
+    }
 
     let now = ZonedDateTime::now().datetime();
     let timestamp = now.strftime("%Y-%m-%dT%H:%M:%S%.6f").to_string();
     Json(json!({
         "status": "success",
-        "synced_count": tenders.len(),
+        "synced_count": feed.rows.len(),
         "platform": "SECOP_II",
         "timestamp": timestamp,
     })).into_response()

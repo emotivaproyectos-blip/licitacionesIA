@@ -52,8 +52,8 @@ impl Feed {
 
         // A response in flight retains its old key and cannot refill the new revision.
         Some(match revision {
-            Some(revision) => format!("{prefix}{revision}:{suffix}"),
-            None => format!("{prefix}{suffix}"),
+            Some(revision) => format!("{prefix}{revision}:live-v2:{suffix}"),
+            None => format!("{prefix}live-v2:{suffix}"),
         })
     }
 }
