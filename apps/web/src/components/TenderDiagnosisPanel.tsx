@@ -52,6 +52,7 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
   const [analysis, setAnalysis] = useState<AbortController | null>(null);
   const activeAnalysis = useRef<AbortController | null>(null);
   const [completed, setCompleted] = useState(false);
+  const [interrupted, setInterrupted] = useState(false);
   const supports = useMemo(() => vaultDocs.filter(isUsableVaultDocument), [vaultDocs]);
   const [vaultFiles, setVaultFiles] = useState<{
     documents: VaultDocument[];
@@ -114,7 +115,9 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
       for (const [id, citations] of matches) evidence.set(id, citations);
       for (const [id, reason] of reasons) pending.set(id, reason);
       publish();
-    }, { closingDate, budgetCop }).catch(failure => {
+    }, { closingDate, budgetCop }, seconds => setVaultProgress(seconds
+        ? `La revisión de la bóveda continuará automáticamente en ${seconds} s…`
+        : 'Gemini está verificando los soportes de la bóveda…')).catch(failure => {
       if (!signal.aborted) setVaultError(failure instanceof Error ? failure.message : 'No pudimos verificar la bóveda.');
     }).finally(() => {
       if (!signal.aborted) setVaultProgress('');
@@ -136,6 +139,7 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
     setFiles(chosen);
     setError('');
     setCompleted(false);
+    setInterrupted(false);
     setRequirements([]);
     setSources([]);
     setNotes([]);
@@ -150,6 +154,7 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
     setAnalysis(controller);
     setError('');
     setCompleted(false);
+    setInterrupted(false);
     setRequirements([]);
     setSources([]);
     setNotes([]);
@@ -190,8 +195,15 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
           if (processNumber && !mentionsProcessReference(pages, processNumber)) {
             scanNotes.push(`${source.name} · Verifica que el archivo corresponda al proceso ${processNumber}. La referencia no aparece en el texto leído.`);
           }
-          const result = await analyzeDiagnosisDocument(pages, signal, numbers => {
+          const showAnalyzing = (numbers: number[]) => {
             setProgress(`${source.name} · Analizando páginas ${numbers.join(', ')} de ${pages.length}…`);
+          };
+          const result = await analyzeDiagnosisDocument(pages, signal, showAnalyzing, (seconds, numbers) => {
+            if (seconds) {
+              setProgress(`${source.name} · El análisis continuará automáticamente en ${seconds} s…`);
+            } else {
+              showAnalyzing(numbers);
+            }
           });
           rows.push(...result.requirements.map(requirement => ({ ...requirement, source })));
           if (result.skipped.length) {
@@ -223,6 +235,7 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
       }
       setRequirements(rows);
       setNotes(scanNotes);
+      setInterrupted(interrupted);
       setCompleted(true);
     } catch (failure) {
       if (!signal.aborted) setError(failure instanceof Error ? failure.message : 'No pudimos iniciar el diagnóstico.');
@@ -259,8 +272,8 @@ export function TenderDiagnosisPanel({ companyNit, companyName, accountId, vault
       </div>
 
       {accountId && <div className="flex flex-wrap items-center gap-3">
-        {!analysis && !completed && <button type="button" className={linkStyle} onClick={() => void runDiagnosis()}>
-          Buscar pliego en SECOP
+        {!analysis && (!completed || interrupted) && <button type="button" className={linkStyle} onClick={() => void runDiagnosis()}>
+          {error || interrupted ? 'Reintentar diagnóstico' : 'Buscar pliego en SECOP'}
         </button>}
         {analysis && <button type="button" className={linkStyle} onClick={() => {
           analysis.abort();

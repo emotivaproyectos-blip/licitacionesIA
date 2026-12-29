@@ -154,6 +154,12 @@ export const SubmissionWizardModal: React.FC<SubmissionWizardModalProps> = ({
   }), [targetEmail, company.nit, tender.id]);
   const isSecop1 = tender.source_platform === 'SECOP_I';
 
+  // Mantener la carga de la carta en el listado si el pliego de SECOP II no la incluye.
+  const fallbackLetter = !isSecop1 && !activeDocs.some(doc => isOfferLetter(doc.id, doc))
+    ? getTenderRequiredDocuments(tender, company).find(doc => isOfferLetter(doc.id, doc))
+    : undefined;
+  const displayedDocs = fallbackLetter ? [fallbackLetter, ...activeDocs] : activeDocs;
+
   // Comprobar la extensión al abrir el modal
   useEffect(() => {
     if (isOpen) {
@@ -407,7 +413,7 @@ export const SubmissionWizardModal: React.FC<SubmissionWizardModalProps> = ({
                   {tender.source_platform.replace('_', ' ')}
                 </span>
                 <span className="px-2 py-0.5 text-[10px] font-bold rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                  {activeDocs.length} Documentos
+                  {displayedDocs.length} Documentos
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-xl">
@@ -668,47 +674,13 @@ export const SubmissionWizardModal: React.FC<SubmissionWizardModalProps> = ({
                 </p>
               )}
 
-              {/* BANNER DE REQUISITO: CARTA DE PRESENTACIÓN PENDIENTE */}
-              {!hasSignedLetter && (
-                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-400 dark:border-amber-700/80 flex items-center justify-between gap-4 flex-wrap">
-                  <div className="flex items-start gap-3">
-                    <div className="p-2 rounded-xl bg-amber-500 text-white font-bold mt-0.5 flex-shrink-0 shadow-xs">
-                      <AlertTriangle className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <p className="font-bold text-amber-950 dark:text-amber-200 text-xs">
-                        Requisito Obligatorio: Carta de Presentación Firmada
-                      </p>
-                      <p className="text-[11.5px] text-amber-900/80 dark:text-amber-300/80 mt-0.5">
-                        Para radicar formalmente en SECOP es indispensable adjuntar la Carta de Presentación o Formatos Oficiales firmados en PDF por el Representante Legal.
-                      </p>
-                    </div>
-                  </div>
-
-                  <label className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer flex items-center gap-1.5 transition-colors flex-shrink-0">
-                    <Paperclip className="w-4 h-4" />
-                    <span>Adjuntar Carta Firmada (.PDF)</span>
-                    <input 
-                      type="file" 
-                      disabled={confirmedPrice === null || isSubmitting}
-                      onChange={(e) => {
-                        const letterDoc = activeDocs.find(d => isOfferLetter(d.id, d)) || { id: 'letter' };
-                        handleFileUpload(letterDoc.id, e);
-                      }} 
-                      accept=".pdf,.doc,.docx" 
-                      className="hidden" 
-                    />
-                  </label>
-                </div>
-              )}
-
               {/* LISTA DE VERIFICACIÓN DE EXPEDIENTE */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Layers className="w-4 h-4 text-blue-600" />
                     <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                      Documentos del expediente ({activeDocs.length})
+                      Documentos del expediente ({displayedDocs.length})
                     </h3>
                   </div>
 
@@ -724,7 +696,7 @@ export const SubmissionWizardModal: React.FC<SubmissionWizardModalProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {activeDocs.map((doc) => {
+                  {displayedDocs.map((doc) => {
                     const isLetterDoc = isOfferLetter(doc.id, doc);
                     const userAtt = attachments[doc.id];
                     const isAttached = isLetterDoc ? hasSignedLetter : !!userAtt;

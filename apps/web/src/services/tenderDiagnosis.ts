@@ -1,4 +1,5 @@
 import { API_BASE_URL } from './api';
+import { requestWithDiagnosisQuota } from './diagnosisQuota';
 import { getVaultDocumentKind, isUsableVaultDocument, type VaultDocument } from './companyVaultService';
 import type { PdfTextPage } from './pdfPageText';
 import { normalizeProcurementText } from './procurementModalities';
@@ -99,20 +100,24 @@ export async function fetchOfficialTenderPdf(
 
 class DiagnosisUnavailable extends Error {}
 class DiagnosisBlocked extends Error {}
+type DiagnosisQuotaProgress = (seconds: number, pages: number[]) => void;
 
 function canRetryAnalysis(error: unknown): boolean {
   return error instanceof DiagnosisUnavailable || error instanceof TypeError
     || (error instanceof DOMException && error.name === 'TimeoutError');
 }
 
-async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortSignal): Promise<DiagnosisBatchResult> {
+async function analyzeDiagnosisPages(
+  pages: PdfTextPage[], signal: AbortSignal, onQuotaProgress?: (seconds: number) => void,
+): Promise<DiagnosisBatchResult> {
   const { apiAuthorization } = await import('./supabase');
-  const response = await fetch(`${API_BASE_URL}/api/v1/secop/tender-diagnosis`, {
+  const request = async () => fetch(`${API_BASE_URL}/api/v1/secop/tender-diagnosis`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...await apiAuthorization() },
     body: JSON.stringify({ pages }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(50_000)]),
   });
+  const response = await requestWithDiagnosisQuota(request, signal, onQuotaProgress);
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) throw new DiagnosisBlocked('Inicia sesión nuevamente para analizar el pliego.');
     if (response.status === 429) throw new DiagnosisBlocked('Se alcanzó el límite de análisis. Intenta nuevamente en un minuto.');
@@ -134,12 +139,15 @@ async function analyzeDiagnosisPages(pages: PdfTextPage[], signal: AbortSignal):
 
 type DiagnosisAttempt = { pages: number[] } & ({ result: DiagnosisBatchResult } | { error: unknown });
 
-export async function analyzeDiagnosisBatch(pages: PdfTextPage[], signal: AbortSignal): Promise<DiagnosisAttempt[]> {
+export async function analyzeDiagnosisBatch(
+  pages: PdfTextPage[], signal: AbortSignal, onQuotaProgress?: DiagnosisQuotaProgress,
+): Promise<DiagnosisAttempt[]> {
   async function attempt(chunk: PdfTextPage[]): Promise<DiagnosisAttempt> {
-    signal.throwIfAborted();
     const numbers = chunk.map(page => page.page);
+    signal.throwIfAborted();
     try {
-      return { pages: numbers, result: await analyzeDiagnosisPages(chunk, signal) };
+      const result = await analyzeDiagnosisPages(chunk, signal, seconds => onQuotaProgress?.(seconds, numbers));
+      return { pages: numbers, result };
     } catch (error) {
       signal.throwIfAborted();
       return { pages: numbers, error };
@@ -172,6 +180,7 @@ export async function analyzeDiagnosisDocument(
   pages: PdfTextPage[],
   signal: AbortSignal,
   onBatch: (pages: number[]) => void,
+  onQuotaProgress?: DiagnosisQuotaProgress,
 ): Promise<DocumentDiagnosis> {
   const { batches, skipped } = groupDiagnosisPages(pages, 4);
   const requirements = new Map<string, CitedRequirement>();
@@ -198,7 +207,7 @@ export async function analyzeDiagnosisDocument(
       const requested = batch.filter(page => outstanding.get(page.page)?.retry);
       if (!requested.length) continue;
       onBatch(requested.map(page => page.page));
-      for (const attempt of await analyzeDiagnosisBatch(batch, signal)) {
+      for (const attempt of await analyzeDiagnosisBatch(batch, signal, onQuotaProgress)) {
         const pending = attempt.pages.filter(page => outstanding.get(page)?.retry);
         if ('error' in attempt) {
           const message = attempt.error instanceof Error ? attempt.error.message : 'Análisis pendiente.';

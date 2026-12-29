@@ -14,6 +14,12 @@ static FILENAMES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[A-Za-z0-9_\-\s.()]+\.(?:pdf|docx?|xlsx?|zip|rar)").unwrap()
 });
 
+const SECOP_I_HOST: &str = "www.contratos.gov.co";
+const SECOP_I_NOTICE_PATH: &str = "/consultas/detalleProceso.do";
+const SECOP_I_DOCUMENTS_PATH: &str = "/resource/ps88-5e3v.json";
+// This public archive is the download origin published by Colombia Compra Eficiente.
+const SECOP_I_ARCHIVE_HOST: &str = "20.96.127.85";
+const SECOP_I_ARCHIVE_PATH: &str = "/descarga/";
 const SECOP_II_HOST: &str = "community.secop.gov.co";
 const DATA_HOST: &str = "www.datos.gov.co";
 const PROCESSES_PATH: &str = "/resource/p6dx-8zbt.json";
@@ -60,6 +66,15 @@ struct ProcessRecord {
 #[derive(Deserialize)]
 struct ProcessUrl { url: String }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SecopIArchiveRecord {
+    identificador: String,
+    nombrearchivo: String,
+    numero_de_constancia: String,
+    ruta_descarga: String,
+}
+
 #[derive(Deserialize)]
 struct ArchiveRecord {
     id_documento: String,
@@ -91,7 +106,7 @@ impl DossierSource {
     pub(super) async fn files(&self, platform: &str, advertised_url: &str, references: [&str; 2]) -> (Vec<String>, String) {
         let (host, alternate_host, path, parameter, pattern) = match platform {
             "SECOP_II" => (SECOP_II_HOST, None, NOTICE_PATH, "noticeUID", &*NOTICE),
-            "SECOP_I" => ("www.contratos.gov.co", Some("contratos.gov.co"), "/consultas/detalleProceso.do", "numConstancia", &*RECORD),
+            "SECOP_I" => (SECOP_I_HOST, Some("contratos.gov.co"), SECOP_I_NOTICE_PATH, "numConstancia", &*RECORD),
             _ => return (Vec::new(), String::new()),
         };
         let identifier = advertised_id(advertised_url, host, alternate_host, path, parameter, pattern).or_else(|| {
@@ -123,9 +138,12 @@ impl DossierSource {
     }
 
     fn target(&self, host: &str, path: &str, query: &[(&str, &str)]) -> Url {
-        let mut url = self.fixture_origin.clone().unwrap_or_else(|| Url::parse(&format!("https://{host}")).unwrap());
+        let scheme = if host == SECOP_I_ARCHIVE_HOST { "http" } else { "https" };
+        let mut url = self.fixture_origin.clone().unwrap_or_else(|| Url::parse(&format!("{scheme}://{host}")).unwrap());
         url.set_path(path);
-        url.query_pairs_mut().extend_pairs(query);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
         url
     }
 
@@ -157,6 +175,9 @@ impl DossierSource {
     }
 
     pub(super) async fn official_pdf(&self, platform: &str, process_url: &str, secop_id: &str) -> Result<OfficialPdf, PdfError> {
+        if platform == "SECOP_I" {
+            return self.secop_i_pdf(process_url, secop_id).await;
+        }
         if platform != "SECOP_II" {
             return Err(PdfError::Unsupported);
         }
@@ -208,6 +229,35 @@ impl DossierSource {
             return Err(PdfError::Unavailable);
         }
         Ok(OfficialPdf { name, contents })
+    }
+
+    async fn secop_i_pdf(&self, process_url: &str, secop_id: &str) -> Result<OfficialPdf, PdfError> {
+        let from_url = advertised_id(process_url, SECOP_I_HOST, Some("contratos.gov.co"),
+            SECOP_I_NOTICE_PATH, "numConstancia", &RECORD);
+        let id = secop_id.trim().strip_prefix("SECOP1.").unwrap_or(secop_id.trim());
+        let from_id = RECORD.is_match(id).then_some(id);
+        if from_url.as_deref().zip(from_id).is_some_and(|(url_id, id)| url_id != id) {
+            return Err(PdfError::InvalidNotice);
+        }
+        let record = from_url.as_deref().or(from_id).ok_or(PdfError::InvalidNotice)?;
+        let lookup = self.target(DATA_HOST, SECOP_I_DOCUMENTS_PATH, &[
+            ("numero_de_constancia", record),
+            ("$select", "identificador,nombrearchivo,numero_de_constancia,ruta_descarga"),
+            ("$where", "lower(extension) = '.pdf' AND (upper(nombrearchivo) like 'PCD_%' OR upper(nombrearchivo) like 'INVMC_%' OR upper(nombrearchivo) like 'PPC_%')"),
+            ("$order", "fecha_creacion DESC,identificador DESC"), ("$limit", "100"),
+        ]);
+        let rows: Vec<SecopIArchiveRecord> = self.catalog_rows(lookup).await?;
+        let (document, label) = select_secop_i_document(&rows, record).ok_or(PdfError::NotPublished)?;
+        // The catalog URL is checked against this exact public host and document ID.
+        // Build the request ourselves so neither tender data nor catalog rows can choose the destination.
+        let path = format!("{SECOP_I_ARCHIVE_PATH}{}", document.identificador);
+        let archive = self.target(SECOP_I_ARCHIVE_HOST, &path, &[]);
+        let pdf = self.fetch_public(archive, "application/pdf,application/octet-stream").await?;
+        let contents = limited_body(pdf, MAX_PDF_BYTES).await?;
+        if !contents[..contents.len().min(1024)].windows(5).any(|header| header == b"%PDF-") {
+            return Err(PdfError::NotPdf);
+        }
+        Ok(OfficialPdf { name: format!("{label} - {}", document.nombrearchivo), contents })
     }
 
     async fn notice_document(&self, notice: &str) -> Result<(String, String), PdfError> {
@@ -274,6 +324,9 @@ fn verified_archive_reference(notice: Option<&str>, request: Option<&str>) -> Op
 }
 
 fn secop_access_restricted(url: &Url, status: u16, location: Option<&str>) -> bool {
+    if url.path().starts_with(SECOP_I_ARCHIVE_PATH) && url.host_str() == Some(SECOP_I_ARCHIVE_HOST) {
+        return matches!(status, 401 | 403);
+    }
     if !matches!(url.path(), NOTICE_PATH | ARCHIVE_PATH) {
         return false;
     }
@@ -300,6 +353,31 @@ async fn limited_body(response: StreamedResponse, max: usize) -> Result<Vec<u8>,
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+fn select_secop_i_document<'a>(rows: &'a [SecopIArchiveRecord], record: &str) -> Option<(&'a SecopIArchiveRecord, &'static str)> {
+    let expected_record = format!("{record}_");
+    rows.iter().filter_map(|row| {
+        let id = &row.identificador;
+        if row.numero_de_constancia != record || !(1..=20).contains(&id.len())
+            || !id.bytes().all(|byte| byte.is_ascii_digit())
+            || row.ruta_descarga != format!("http://{SECOP_I_ARCHIVE_HOST}{SECOP_I_ARCHIVE_PATH}{id}") {
+            return None;
+        }
+        let filename = row.nombrearchivo.to_ascii_uppercase();
+        let (kind, suffix) = filename.split_once("_PROCESO_")?;
+        let (entity, file_id) = suffix.strip_prefix(expected_record.as_str())?.strip_suffix(".PDF")?.split_once('_')?;
+        if entity.is_empty() || !entity.bytes().all(|byte| byte.is_ascii_digit()) || file_id != id.as_str() {
+            return None;
+        }
+        let (priority, label) = match kind {
+            "PCD" => (3, "Pliego definitivo"),
+            "INVMC" => (2, "Invitación pública"),
+            "PPC" => (1, "Proyecto de pliego"),
+            _ => return None,
+        };
+        Some((Reverse(priority), row, label))
+    }).min_by_key(|(priority, _, _)| *priority).map(|(_, row, label)| (row, label))
 }
 
 fn official_document(html: &str) -> Option<(String, &str)> {
@@ -422,6 +500,76 @@ mod tests {
         server.abort();
 
         assert!(matches!(result, Err(PdfError::AccessRestricted)));
+    }
+
+    fn secop_i_row(record: &str, kind: &str, id: &str) -> SecopIArchiveRecord {
+        SecopIArchiveRecord {
+            identificador: id.to_owned(),
+            nombrearchivo: format!("{kind}_PROCESO_{record}_252399011_{id}.pdf"),
+            numero_de_constancia: record.to_owned(),
+            ruta_descarga: format!("http://{SECOP_I_ARCHIVE_HOST}{SECOP_I_ARCHIVE_PATH}{id}"),
+        }
+    }
+
+    #[test]
+    fn secop_i_selects_official_document_and_rejects_unrelated_or_invalid_downloads() {
+        let record = "26-13-14875022";
+        let mut invalid_url = secop_i_row(record, "PCD", "50");
+        invalid_url.ruta_descarga = "http://127.0.0.1/descarga/50".into();
+        let mut mismatched_id = secop_i_row(record, "PCD", "49");
+        mismatched_id.ruta_descarga = format!("http://{SECOP_I_ARCHIVE_HOST}/descarga/99");
+        let rows = [
+            invalid_url, mismatched_id, secop_i_row("26-13-999999", "PCD", "40"),
+            secop_i_row(record, "DA", "30"), secop_i_row(record, "INVMC", "20"),
+            secop_i_row(record, "PPC", "10"),
+        ];
+        let selected = select_secop_i_document(&rows, record).unwrap();
+        assert_eq!((selected.0.identificador.as_str(), selected.1), ("20", "Invitación pública"));
+        assert!(select_secop_i_document(&rows[..4], record).is_none());
+        let definitive = [secop_i_row(record, "PPC", "60"), secop_i_row(record, "PCD", "25"),
+            secop_i_row(record, "PCD", "15")];
+        let preferred = select_secop_i_document(&definitive, record).unwrap();
+        assert_eq!((preferred.0.identificador.as_str(), preferred.1), ("25", "Pliego definitivo"));
+    }
+
+    #[tokio::test]
+    async fn secop_i_uses_public_catalog_and_downloads_the_selected_pdf() {
+        use laravel::axum::{Json, Router, extract::Query, routing::get};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let record = "26-13-14875022";
+        let fixture = Router::new()
+            .route(SECOP_I_DOCUMENTS_PATH, get(move |Query(query): Query<HashMap<String, String>>| async move {
+                assert_eq!(query.get("numero_de_constancia").map(String::as_str), Some(record));
+                let row = |kind: &str, id: &str| json!({
+                    "identificador": id, "nombrearchivo": format!("{kind}_PROCESO_{record}_252399011_{id}.pdf"),
+                    "numero_de_constancia": record,
+                    "ruta_descarga": format!("http://{SECOP_I_ARCHIVE_HOST}/descarga/{id}"),
+                });
+                Json(json!([row("DA", "30"), row("INVMC", "20"), row("PPC", "10")]))
+            }))
+            .route("/descarga/20", get(|| async { "%PDF-1.7\npublic invitation" }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { laravel::axum::serve(listener, fixture).await.unwrap() });
+        let source = DossierSource {
+            client: Client::for_provider().configure_transport(|transport| transport.no_proxy()),
+            data_token: None, fixture_origin: Some(origin),
+        };
+        let application = laravel::Application::configure().create();
+        let (result, conflict) = application.scope(async || {
+            let result = source.official_pdf("SECOP_I", "", "SECOP1.26-13-14875022").await;
+            let conflict = source.official_pdf("SECOP_I",
+                "https://www.contratos.gov.co/consultas/detalleProceso.do?numConstancia=26-13-14875022",
+                "SECOP1.26-13-14874788").await;
+            (result, conflict)
+        }).await;
+        server.abort();
+        let Ok(pdf) = result else { panic!("official invitation was not downloaded") };
+        assert!(pdf.name.starts_with("Invitación pública"));
+        assert!(pdf.contents.starts_with(b"%PDF-1.7"));
+        assert!(matches!(conflict, Err(PdfError::InvalidNotice)));
     }
 
     #[test]

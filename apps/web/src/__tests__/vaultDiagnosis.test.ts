@@ -149,3 +149,25 @@ test('evidence uses standard company labels while keeping the original citations
 function paragraphs(index: number) {
   return `${documents[index].document.name} recibido a satisfacción.`;
 }
+
+test('a temporary vault request quota resumes the same review and preserves its evidence', async context => {
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'vault-fixture', user: { is_anonymous: false } } }, error: null,
+  }));
+  const sent: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    sent.push(String(options.body));
+    if (sent.length === 1) return Response.json({ detail: { retry_after_seconds: 1 } }, { status: 429 });
+    const body = JSON.parse(String(options.body));
+    return Response.json({ matches: [{ requirement_id: 7, evidence: [{ passage_id: body.passages[0].id, quote: paragraphs(0) }] }] });
+  });
+  const pauses: number[] = [];
+  const verified: number[] = [];
+  await reviewVaultRequirements([requirement], documents, company, new AbortController().signal, matches => {
+    verified.push(...matches.keys());
+  }, {}, seconds => pauses.push(seconds));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0], sent[1]);
+  assert.deepEqual(pauses, [2, 0]);
+  assert.deepEqual(verified, [7]);
+});

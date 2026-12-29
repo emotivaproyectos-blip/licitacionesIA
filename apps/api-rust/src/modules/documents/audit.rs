@@ -49,9 +49,10 @@ impl DocumentAudit {
         let _download = self.source_downloads.try_acquire().map_err(|_| {
             detail(StatusCode::SERVICE_UNAVAILABLE, "Hay varias consultas de pliegos en curso. Intenta nuevamente.")
         })?;
-        let fetch = self.source.official_pdf(field("source_platform"), field("process_url"), field("secop_id"));
+        let platform = field("source_platform");
+        let fetch = self.source.official_pdf(platform, field("process_url"), field("secop_id"));
         let pdf = tokio::time::timeout(Duration::from_secs(22), fetch).await
-            .map_err(|_| pdf_error(PdfError::Unavailable))?.map_err(pdf_error)?;
+            .map_err(|_| pdf_error(PdfError::Unavailable, platform))?.map_err(|error| pdf_error(error, platform))?;
         let filename = url::form_urlencoded::byte_serialize(pdf.name.as_bytes()).collect::<String>().replace('+', "%20");
         let document_version = format!("\"{}\"", hex::encode(Sha256::digest(&pdf.contents)));
         Ok(([
@@ -118,17 +119,18 @@ impl DocumentAudit {
     }
 }
 
-fn pdf_error(error: PdfError) -> Response {
+fn pdf_error(error: PdfError, platform: &str) -> Response {
+    let source = if platform == "SECOP_I" { "SECOP I" } else { "SECOP II" };
     let (status, message) = match error {
-        PdfError::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "La descarga automática está disponible para SECOP II. Para este expediente, puedes cargar el PDF manualmente."),
-        PdfError::InvalidNotice => (StatusCode::UNPROCESSABLE_ENTITY, "La ficha no contiene un identificador válido del expediente de SECOP II."),
-        PdfError::NotPublished => (StatusCode::NOT_FOUND, "SECOP II no muestra un pliego o invitación pública en PDF en este expediente."),
-        PdfError::AccessRestricted => (StatusCode::FAILED_DEPENDENCY, "SECOP II restringió el acceso automatizado al expediente o al archivo. Intenta cuando la descarga pública vuelva a estar disponible."),
-        PdfError::Unavailable => (StatusCode::BAD_GATEWAY, "SECOP II no permitió consultar el documento en este momento. Intenta nuevamente o carga el PDF."),
-        PdfError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "El pliego oficial supera los 15 MB. Puedes cargar manualmente una copia PDF más ligera."),
-        PdfError::NotPdf => (StatusCode::UNPROCESSABLE_ENTITY, "SECOP II no devolvió un PDF legible para el pliego publicado."),
+        PdfError::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "La descarga automática está disponible para SECOP I y SECOP II.".to_owned()),
+        PdfError::InvalidNotice => (StatusCode::UNPROCESSABLE_ENTITY, format!("La ficha no contiene un identificador válido del expediente de {source}.")),
+        PdfError::NotPublished => (StatusCode::NOT_FOUND, format!("{source} no muestra un pliego o invitación pública en PDF en este expediente.")),
+        PdfError::AccessRestricted => (StatusCode::FAILED_DEPENDENCY, format!("{source} restringió el acceso automatizado al expediente o al archivo. Intenta cuando la descarga pública vuelva a estar disponible.")),
+        PdfError::Unavailable => (StatusCode::BAD_GATEWAY, format!("{source} no permitió consultar el documento en este momento. Intenta nuevamente o carga el PDF.")),
+        PdfError::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "El pliego oficial supera los 15 MB. Puedes cargar manualmente una copia PDF más ligera.".to_owned()),
+        PdfError::NotPdf => (StatusCode::UNPROCESSABLE_ENTITY, format!("{source} no devolvió un PDF legible para el pliego publicado.")),
     };
-    detail(status, message)
+    detail(status, &message)
 }
 
 pub(crate) fn routes(router: &mut Router, auditor: Arc<DocumentAudit>) {

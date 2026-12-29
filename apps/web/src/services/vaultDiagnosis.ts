@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { API_BASE_URL } from './api';
+import { requestWithDiagnosisQuota } from './diagnosisQuota';
 import type { VaultDocument } from './companyVaultService';
 import type { PdfTextPage } from './pdfPageText';
 import { normalizeProcurementText } from './procurementModalities';
@@ -364,6 +365,7 @@ export async function reviewVaultRequirements(
   requirements: VaultReviewRequirement[], documents: ReadDocument[], company: { nit: string; name: string }, signal: AbortSignal,
   onBatch: (matches: Map<number, VaultCitation[]>, processed: number, pending: Map<number, VaultPending>) => void,
   context: { closingDate?: string; budgetCop?: number } = {},
+  onQuotaProgress?: (seconds: number) => void,
 ) {
   if (!requirements.length || !documents.length) return;
   const batches = buildVaultReviewBatches(requirements, documents, company);
@@ -382,9 +384,10 @@ export async function reviewVaultRequirements(
     signal.throwIfAborted();
     const body = JSON.stringify({ company_nit: company.nit, company_name: company.name, closing_date: closingDay, budget_cop: budget,
       requirements: batch.requirements, passages: batch.passages.map(({ id, document, text, simulation }) => ({ id, document, text, simulation })) });
-    const response = await fetch(API_BASE_URL + '/api/v1/secop/tender-diagnosis/vault', {
+    const request = () => fetch(API_BASE_URL + '/api/v1/secop/tender-diagnosis/vault', {
       method: 'POST', headers, body, signal: AbortSignal.any([signal, AbortSignal.timeout(48_000)]),
     }).catch(() => undefined);
+    const response = await requestWithDiagnosisQuota(request, signal, onQuotaProgress);
     signal.throwIfAborted();
     if (response?.status === 401 || response?.status === 403) throw new Error('Inicia sesión nuevamente para verificar la bóveda.');
     if (response && !response.ok && response.status !== 429 && response.status < 500) {

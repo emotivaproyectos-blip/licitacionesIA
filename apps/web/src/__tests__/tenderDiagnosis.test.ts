@@ -145,6 +145,43 @@ test('document recovery stops after a rate limit and keeps pages visibly pending
   assert.match(result.pending[0].message ?? '', /límite de análisis/);
 });
 
+test('a rate-limited document resumes the same pages after the server quota resets', async (context) => {
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  const sent: number[][] = [];
+  const pauses: Array<[number, number[]]> = [];
+  const firstRequirement = { ...requirement, page: 2 };
+  context.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+    const pages = JSON.parse(String(options.body)).pages as Array<{ page: number }>;
+    sent.push(pages.map(({ page }) => page));
+    if (sent.length === 2) return Response.json({ detail: { retry_after_seconds: 1 } }, { status: 429 });
+    return Response.json({ requirements: [sent.length === 1 ? firstRequirement : requirement], incomplete: false });
+  });
+  const pages = [1, 2, 3, 4, 5, 6].map(page => ({ page, text: 'Texto legible del pliego' }));
+  const result = await analyzeDiagnosisDocument(pages, new AbortController().signal, () => {},
+    (seconds, numbers) => pauses.push([seconds, numbers]));
+  assert.deepEqual(sent, [[1, 2, 3, 4], [5, 6], [5, 6]]);
+  assert.deepEqual(pauses, [[2, [5, 6]], [0, [5, 6]]]);
+  assert.deepEqual(result, { requirements: [firstRequirement, requirement], skipped: [], pending: [] });
+});
+
+test('canceling a diagnosis during a quota pause does not send another request', async (context) => {
+  context.mock.method(supabase.auth, 'getSession', async () => ({
+    data: { session: { access_token: 'local-diagnosis-fixture', user: { is_anonymous: false } } },
+    error: null,
+  }));
+  const fetch = context.mock.method(globalThis, 'fetch', async () => new Response(null, {
+    status: 429, headers: { 'retry-after': '60' },
+  }));
+  const controller = new AbortController();
+  const pages = [{ page: 1, text: 'Texto legible del pliego' }];
+  await assert.rejects(analyzeDiagnosisDocument(pages, controller.signal, () => {},
+    () => controller.abort()), { name: 'AbortError' });
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 test('the final retry uses adjacent context without reopening completed pages', async (context) => {
   const sent: number[][] = [];
   context.mock.method(supabase.auth, 'getSession', async () => ({
