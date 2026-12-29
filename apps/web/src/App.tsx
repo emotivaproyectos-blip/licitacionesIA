@@ -335,7 +335,7 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [activeSector, setActiveSector] = useState<string>('todos');
   const [rawTenders, setRawTenders] = useState<TenderDTO[]>([]);
-  const [tenderFeedSource, setTenderFeedSource] = useState<'live' | 'snapshot' | 'unavailable'>('live');
+  const [tenderFeedSource, setTenderFeedSource] = useState<'live' | 'snapshot' | 'partial' | 'unavailable'>('live');
   const tenderRequest = useRef(0);
   const [isLoadingTenders, setIsLoadingTenders] = useState<boolean>(true);
   const [isSearchingLive, setIsSearchingLive] = useState<boolean>(false);
@@ -757,6 +757,26 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
 
     return () => clearTimeout(timer);
   }, [searchTerm, activeSector, platformFilter, modalityFilter, loadOfficialTenders, company.nit]);
+
+  useEffect(() => {
+    if (isLoadingTenders || isSearchingLive || modalityFilter === 'saved') return;
+    const delay = tenderFeedSource === 'live' ? 120_000 : 45_000;
+    const timer = setTimeout(() => {
+      if (document.visibilityState === 'visible') {
+        loadOfficialTenders(searchTerm.trim() || undefined, true, platformFilter, modalityFilter);
+      }
+    }, delay);
+    const refreshOnVisible = () => {
+      if (document.visibilityState === 'visible') {
+        loadOfficialTenders(searchTerm.trim() || undefined, true, platformFilter, modalityFilter);
+      }
+    };
+    document.addEventListener('visibilitychange', refreshOnVisible);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', refreshOnVisible);
+    };
+  }, [isLoadingTenders, isSearchingLive, tenderFeedSource, searchTerm, platformFilter, modalityFilter, loadOfficialTenders]);
 
   // Manejo de filtros rápidos por sector
   const handleSectorChange = (sector: string, searchKey?: string) => {
@@ -1682,6 +1702,12 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
             </p>
           )}
 
+          {!isLoadingTenders && !browsingSavedTenders && tenderFeedSource === 'partial' && (
+            <p role="status" className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-200">
+              Una plataforma SECOP tarda en responder. Mostramos los resultados disponibles y volveremos a consultar automáticamente.
+            </p>
+          )}
+
           {/* BARRA DE RESULTADOS Y SELECTOR DE VISTA */}
           <ResultsControlBar
             totalResults={sortedAndFilteredTenders.length}
@@ -1809,7 +1835,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
               <Search className="w-10 h-10 mx-auto text-slate-300 dark:text-slate-600" />
               <div className="space-y-1">
                 <p className="text-sm font-bold text-[#0B1739] dark:text-slate-200">
-                  {!browsingSavedTenders && tenderFeedSource === 'snapshot' ? 'No hay licitaciones activas en la captura para estos filtros' : 'No se encontraron licitaciones activas'}
+                  {!browsingSavedTenders && tenderFeedSource === 'snapshot' ? 'No hay licitaciones activas en la captura para estos filtros' : tenderFeedSource === 'partial' ? 'Aguardando los resultados de la plataforma pendiente' : 'No se encontraron licitaciones activas'}
                 </p>
                 <p className="text-xs text-[#64748B]">Intenta ajustar tus términos de búsqueda o cambiar los filtros de modalidad</p>
               </div>

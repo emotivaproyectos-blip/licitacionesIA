@@ -4,7 +4,7 @@ use serde_json::json;
 use url::form_urlencoded;
 
 use crate::core::query::parse_limit;
-use super::{SecopSource, SecopUnavailable, TenderQuery, feed_cache};
+use super::{FeedSource, SecopSource, SecopUnavailable, TenderQuery, feed_cache};
 
 pub(super) async fn run(source: &SecopSource, raw_query: &str, use_redis: bool) -> Response {
     let limit = match sync_limit(raw_query) {
@@ -25,7 +25,7 @@ pub(super) async fn run(source: &SecopSource, raw_query: &str, use_redis: bool) 
         minima_cuantia: false,
     }).await;
     let Ok(feed) = feed else { return SecopUnavailable.into_response() };
-    if feed.from_snapshot {
+    if feed.source != FeedSource::Live {
         return SecopUnavailable.into_response();
     }
 

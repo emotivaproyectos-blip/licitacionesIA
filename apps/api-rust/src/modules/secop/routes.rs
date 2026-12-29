@@ -9,7 +9,7 @@ use url::form_urlencoded;
 
 use crate::core::{operator::RequireOperator, query::parse_limit, rate_limiter::RateLimiter};
 use super::feed_cache::{self, Feed};
-use super::{SecopSource, SecopTender, TenderQuery};
+use super::{FeedSource, SecopSource, SecopTender, TenderQuery};
 
 pub(crate) const SECOP_DATA_SOURCE: HeaderName = HeaderName::from_static("x-secop-data-source");
 
@@ -24,11 +24,14 @@ impl IntoResponse for SecopUnavailable {
     }
 }
 
-pub(crate) fn feed_response<T: Serialize>(data: T, from_snapshot: bool) -> Response {
+pub(crate) fn feed_response<T: Serialize>(data: T, source: FeedSource) -> Response {
     let mut response = Json(data).into_response();
-    if from_snapshot {
-        response.headers_mut().insert(SECOP_DATA_SOURCE, HeaderValue::from_static("snapshot"));
-    }
+    let value = match source {
+        FeedSource::Live => return response,
+        FeedSource::Snapshot => "snapshot",
+        FeedSource::Partial => "partial",
+    };
+    response.headers_mut().insert(SECOP_DATA_SOURCE, HeaderValue::from_static(value));
     response
 }
 
@@ -122,10 +125,10 @@ async fn live_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
         Ok(feed) => feed,
         Err(error) => return error.into_response(),
     };
-    if !feed.from_snapshot && let Some(key) = &cache_key {
+    if feed.source == FeedSource::Live && let Some(key) = &cache_key {
         feed_cache::put(&source.local_cache, key, &feed.rows, use_redis).await;
     }
-    feed_response(feed.rows, feed.from_snapshot)
+    feed_response(feed.rows, feed.source)
 }
 
 async fn minima_tenders(source: &SecopSource, raw_query: &str) -> Response {
@@ -141,7 +144,7 @@ async fn minima_tenders(source: &SecopSource, raw_query: &str) -> Response {
         query.get("department").map(AsRef::as_ref),
         query.get("q").map(AsRef::as_ref),
     ).await {
-        Ok(feed) => feed_response(feed.rows, feed.from_snapshot),
+        Ok(feed) => feed_response(feed.rows, feed.source),
         Err(error) => error.into_response(),
     }
 }

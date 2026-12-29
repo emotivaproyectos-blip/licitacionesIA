@@ -4,7 +4,7 @@ use serde::Serialize;
 
 const THRESHOLD: u64 = 3;
 const RECOVERY: Duration = Duration::from_secs(45);
-pub(super) const CALL_TIMEOUT_MILLIS: i64 = 4500;
+pub(super) const CALL_TIMEOUT_MILLIS: i64 = 30_000;
 
 #[derive(Default)]
 enum State {
@@ -33,9 +33,9 @@ pub(super) enum Outcome {
 #[derive(Serialize)]
 pub(crate) struct CircuitTelemetry {
     name: &'static str,
-    state: &'static str,
+    pub(super) state: &'static str,
     is_operational: bool,
-    failure_count: u64,
+    pub(super) failure_count: u64,
     failure_threshold: u64,
     tripped_count: u64,
     call_timeout_seconds: f64,

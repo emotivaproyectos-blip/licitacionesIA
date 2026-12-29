@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use jiff::ZonedDateTime;
+use jiff::{ZonedDateTime, tz::Offset};
 use jiff::civil::DateTime;
 use laravel::{config::Env, http::client::Client, time::ToSpan};
 use serde::{Deserialize, Serialize};
@@ -84,7 +84,8 @@ pub struct SecopSource {
     app_token: Option<String>,
     shared_redis: bool,
     pub(crate) local_cache: LocalCache,
-    circuit: Arc<Mutex<Circuit>>,
+    secop_i_circuit: Arc<Mutex<Circuit>>,
+    secop_ii_circuit: Arc<Mutex<Circuit>>,
 }
 
 pub struct TenderQuery<'a> {
@@ -97,7 +98,14 @@ pub struct TenderQuery<'a> {
 
 pub(crate) struct TenderFeed {
     pub rows: Vec<SecopTender>,
-    pub from_snapshot: bool,
+    pub source: FeedSource,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeedSource {
+    Live,
+    Snapshot,
+    Partial,
 }
 
 impl SecopSource {
@@ -116,40 +124,73 @@ impl SecopSource {
             None
         };
         Ok(Self {
-            client: Client::for_provider().timeout(CALL_TIMEOUT_MILLIS.milliseconds()).connect_timeout(15.seconds()),
+            client: Client::for_provider().timeout(CALL_TIMEOUT_MILLIS.milliseconds()).connect_timeout(25.seconds()),
             origin,
             app_token,
             shared_redis,
             local_cache,
-            circuit: Arc::new(Mutex::new(Circuit::default())),
+            secop_i_circuit: Arc::new(Mutex::new(Circuit::default())),
+            secop_ii_circuit: Arc::new(Mutex::new(Circuit::default())),
         })
     }
 
-    fn circuit(&self) -> MutexGuard<'_, Circuit> {
-        self.circuit.lock().unwrap_or_else(PoisonError::into_inner)
+    fn circuit(&self, platform: &str) -> MutexGuard<'_, Circuit> {
+        let circuit = if platform == "SECOP_I" { &self.secop_i_circuit } else { &self.secop_ii_circuit };
+        circuit.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn circuit_telemetry(&self) -> impl Serialize {
-        self.circuit().telemetry(Instant::now())
+        let now = Instant::now();
+        let first = self.circuit("SECOP_I").telemetry(now);
+        let second = self.circuit("SECOP_II").telemetry(now);
+        let severity = |state| match state { "OPEN" => 2, "HALF_OPEN" => 1, _ => 0 };
+        let overall = if (severity(first.state), first.failure_count) >= (severity(second.state), second.failure_count) {
+            &first
+        } else {
+            &second
+        };
+        let mut health = serde_json::to_value(overall).expect("circuit telemetry is serializable");
+        health["platforms"] = serde_json::json!({"SECOP_I": first, "SECOP_II": second});
+        health
     }
 
     pub(crate) fn reset_circuit(&self) {
-        self.circuit().reset();
+        self.circuit("SECOP_I").reset();
+        self.circuit("SECOP_II").reset();
     }
 
     pub(crate) async fn fetch(&self, query: &TenderQuery<'_>) -> Result<TenderFeed, SecopUnavailable> {
         if query.limit == 0 {
-            return Ok(TenderFeed { rows: Vec::new(), from_snapshot: false });
+            return Ok(TenderFeed { rows: Vec::new(), source: FeedSource::Live });
         }
-        if let Some(rows) = self.fetch_live(query).await {
-            if !rows.is_empty() {
-                fallback::remember(&self.local_cache, &rows, self.shared_redis, query.minima_cuantia).await;
-            }
-            return Ok(TenderFeed { rows, from_snapshot: false });
+        if query.minima_cuantia || query.platform == "SECOP_II" {
+            return self.fetch_platform(query, "SECOP_II").await.ok_or(SecopUnavailable);
         }
-        let rows = fallback::recover(&self.local_cache, query, self.shared_redis).await
-            .ok_or(SecopUnavailable)?;
-        Ok(TenderFeed { rows, from_snapshot: true })
+        if query.platform == "SECOP_I" {
+            return self.fetch_platform(query, "SECOP_I").await.ok_or(SecopUnavailable);
+        }
+
+        let (second, first) = tokio::join!(self.fetch_platform(query, "SECOP_II"), self.fetch_platform(query, "SECOP_I"));
+        if second.is_none() && first.is_none() {
+            return Err(SecopUnavailable);
+        }
+        let live_count = [&first, &second].iter()
+            .filter(|feed| feed.as_ref().is_some_and(|feed| feed.source == FeedSource::Live)).count();
+        let source = match live_count {
+            2 => FeedSource::Live,
+            1 => FeedSource::Partial,
+            _ => FeedSource::Snapshot,
+        };
+        let second = second.map_or_else(Vec::new, |feed| feed.rows);
+        let first = first.map_or_else(Vec::new, |feed| feed.rows);
+        let mut rows = interleave(second, first);
+        apply_limit(&mut rows, query.limit);
+        if source == FeedSource::Live && !rows.is_empty()
+            && query.search.is_none_or(|value| value.trim().is_empty())
+            && query.department.is_none_or(|value| value.trim().is_empty()) {
+            fallback::remember_combined(&self.local_cache, &rows, self.shared_redis).await;
+        }
+        Ok(TenderFeed { rows, source })
     }
 
     async fn fetch_minima(&self, limit: i64, department: Option<&str>, search: Option<&str>) -> Result<TenderFeed, SecopUnavailable> {
@@ -163,10 +204,10 @@ impl SecopSource {
         self.fetch(&query).await
     }
 
-    async fn find_process(&self, process_number: &str) -> Result<(Option<Tender>, bool), SecopUnavailable> {
+    async fn find_process(&self, process_number: &str) -> Result<(Option<Tender>, FeedSource), SecopUnavailable> {
         let search = process_number.trim();
         if search.is_empty() {
-            return Ok((None, false));
+            return Ok((None, FeedSource::Live));
         }
         let reference = search.to_lowercase();
         let lookup = TenderQuery {
@@ -178,47 +219,35 @@ impl SecopSource {
         };
 
         // SODA searches all text columns. A mention in another process is insufficient.
-        if let Some(mut rows) = self.fetch_live(&lookup).await {
-            if let Some(index) = rows.iter().position(|row| row.tender.matches_process(&reference)) {
-                fallback::remember(&self.local_cache, &rows, self.shared_redis, false).await;
-                return Ok((Some(rows.swap_remove(index).tender), false));
-            }
-            return Ok((None, false));
-        }
-        let record = fallback::find_process(&self.local_cache, &reference, self.shared_redis)
-            .await.ok_or(SecopUnavailable)?;
-        Ok((record, true))
+        let feed = self.fetch(&lookup).await?;
+        let record = feed.rows.into_iter().find(|row| row.tender.matches_process(&reference)).map(|row| row.tender);
+        Ok((record, feed.source))
     }
 
-    async fn fetch_live(&self, query: &TenderQuery<'_>) -> Option<Vec<SecopTender>> {
-        let attempt = self.circuit().begin(Instant::now())?;
-        let live = self.fetch_sources(query, ZonedDateTime::now().datetime()).await;
-        let outcome = if live.is_some() { Outcome::Live } else { Outcome::Failed };
-        self.circuit().finish(attempt, outcome, Instant::now());
-        live
-    }
-
-    async fn fetch_sources(&self, query: &TenderQuery<'_>, now: DateTime) -> Option<Vec<SecopTender>> {
-        let mut rows = match query.platform {
-            _ if query.minima_cuantia => self.secop_ii(query, now).await?,
-            "SECOP_I" => self.secop_i(query, now, query.limit).await?,
-            "SECOP_II" => self.secop_ii(query, now).await?,
-            _ => {
-                let (second, first) = tokio::join!(
-                    self.secop_ii(query, now),
-                    self.secop_i(query, now, query.limit.div_euclid(2) + 5),
-                );
-                match (second, first) {
-                    (Some(mut second), Some(first)) => { second.extend(first); second }
-                    (Some(rows), None) | (None, Some(rows)) if !rows.is_empty() => rows,
-                    _ => return None,
+    async fn fetch_platform(&self, query: &TenderQuery<'_>, platform: &str) -> Option<TenderFeed> {
+        let query = TenderQuery { platform, ..*query };
+        let now = ZonedDateTime::now().with_time_zone(Offset::constant(-5).to_time_zone()).datetime();
+        let attempt = self.circuit(platform).begin(Instant::now());
+        if let Some(attempt) = attempt {
+            let live = if platform == "SECOP_I" {
+                self.secop_i(&query, now, query.limit).await
+            } else {
+                self.secop_ii(&query, now).await
+            };
+            let outcome = if live.is_some() { Outcome::Live } else { Outcome::Failed };
+            self.circuit(platform).finish(attempt, outcome, Instant::now());
+            if let Some(mut rows) = live {
+                if !query.minima_cuantia {
+                    apply_limit(&mut rows, query.limit);
                 }
+                if !rows.is_empty() {
+                    fallback::remember(&self.local_cache, &rows, self.shared_redis, &query).await;
+                }
+                return Some(TenderFeed { rows, source: FeedSource::Live });
             }
         };
-        if !query.minima_cuantia {
-            apply_limit(&mut rows, query.limit);
-        }
-        Some(rows)
+        let rows = fallback::recover(&self.local_cache, &query, self.shared_redis).await?;
+        Some(TenderFeed { rows, source: FeedSource::Snapshot })
     }
 
     async fn secop_i(&self, query: &TenderQuery<'_>, now: DateTime, limit: i64) -> Option<Vec<SecopTender>> {
@@ -269,7 +298,7 @@ impl SecopSource {
         if matches!(dataset, SECOP_II_CONTRACTS | SECOP_II_PAA) {
             request = request.timeout(15.seconds());
         }
-        if dataset == SECOP_II_DATASET && let Some(token) = &self.app_token {
+        if matches!(dataset, SECOP_I_DATASET | SECOP_II_DATASET) && let Some(token) = &self.app_token {
             request = request.header("X-App-Token", token);
         }
         match request.await.and_then(|response| response.ensure_successful()).and_then(|response| response.json()) {
@@ -280,6 +309,17 @@ impl SecopSource {
             }
         }
     }
+}
+
+fn interleave(second: Vec<SecopTender>, first: Vec<SecopTender>) -> Vec<SecopTender> {
+    let mut second = second.into_iter();
+    let mut first = first.into_iter();
+    let mut rows = Vec::with_capacity(second.len() + first.len());
+    while second.len() != 0 || first.len() != 0 {
+        rows.extend(second.next());
+        rows.extend(first.next());
+    }
+    rows
 }
 
 fn apply_limit(rows: &mut Vec<SecopTender>, limit: i64) {

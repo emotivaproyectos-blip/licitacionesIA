@@ -44,12 +44,16 @@ pub fn secop_i(rows: &[Row], now: DateTime) -> Vec<SecopTender> {
             let unspsc = unspsc_digits(&scalar(row, &["id_clase", "id_familia", "codigo_principal_de_categoria"])
                 .unwrap_or_default());
             let process_url = secop_i_url(row.get("ruta_proceso_en_secop_i"), &secop_id);
+            let official_close = text(row, &["fecha_de_cierre", "fecha_limite_de_presentacion"]);
+            if official_close.is_some_and(|value| value.parse::<DateTime>().is_ok_and(|date| date <= now)) {
+                return None;
+            }
 
             Some(SecopTender {
                 id: Some(secop_id.clone()),
                 entity_nit: row.get("nit_de_la_entidad").and_then(Value::as_str).map(str::to_owned),
                 estado_resumen: None,
-                verification_notes: None,
+                verification_notes: official_close.is_none().then(|| "Fecha de cierre pendiente de verificar en SECOP I.".into()),
                 tender: Tender {
                     secop_id,
                     process_number,
@@ -64,7 +68,7 @@ pub fn secop_i(rows: &[Row], now: DateTime) -> Vec<SecopTender> {
                     city: location(row, "municipio_entidad"),
                     publication_date: text(row, &["fecha_de_cargue_en_el_secop"])
                         .map_or_else(|| now.to_string(), str::to_owned),
-                    closing_date: text(row, &["fecha_de_cierre"])
+                    closing_date: official_close
                         .map_or_else(|| format!("{}T23:59:59.000", now.date()), str::to_owned),
                     status: text(row, &["estado_del_proceso"]).unwrap_or("Convocado").into(),
                     unspsc_codes: vec![if unspsc.is_empty() { "80101500".into() } else { unspsc }],
@@ -73,7 +77,7 @@ pub fn secop_i(rows: &[Row], now: DateTime) -> Vec<SecopTender> {
                     modalidad_de_contratacion: None,
                     is_minima_cuantia: false,
                     is_time_unspecified: false,
-                    requires_secop_verification: false,
+                    requires_secop_verification: official_close.is_none(),
                 },
             })
         })

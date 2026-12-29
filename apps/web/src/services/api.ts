@@ -249,11 +249,14 @@ interface ClientCacheEntry<T> {
 
 export interface TenderFeedResult {
   tenders: TenderDTO[];
-  source: 'live' | 'snapshot' | 'unavailable';
+  source: 'live' | 'snapshot' | 'partial' | 'unavailable';
 }
 
 const clientTendersCache = new Map<string, ClientCacheEntry<TenderDTO[]>>();
+const pendingTenders = new Map<string, Promise<TenderFeedResult>>();
 const CLIENT_CACHE_TTL_MS = 60 * 1000; // 60 segundos de validez en memoria
+const BACKEND_TIMEOUT_MS = 38_000;
+const SODA_TIMEOUT_MS = 30_000;
 
 export function getClientCachedTenders(key: string): TenderDTO[] | null {
   const entry = clientTendersCache.get(key);
@@ -293,7 +296,25 @@ export async function fetchLiveTenders(
   if (localCached) {
     return { tenders: localCached, source: 'live' };
   }
+  const pending = pendingTenders.get(cacheKey);
+  if (pending) return pending;
+  const request = requestLiveTenders(cacheKey, query, department, limit, platform, modality);
+  pendingTenders.set(cacheKey, request);
+  try {
+    return await request;
+  } finally {
+    pendingTenders.delete(cacheKey);
+  }
+}
 
+async function requestLiveTenders(
+  cacheKey: string,
+  query: string | undefined,
+  department: string | undefined,
+  limit: number,
+  platform: 'all' | 'SECOP_I' | 'SECOP_II',
+  modality?: 'all' | 'minima_cuantia'
+): Promise<TenderFeedResult> {
   // La API distingue una consulta vacía de una caída sin captura disponible.
   try {
     const params = new URLSearchParams();
@@ -304,33 +325,33 @@ export async function fetchLiveTenders(
     if (department && department.trim()) params.set('department', department.trim());
 
     const res = await fetch(`${API_BASE_URL}/api/v1/tenders?${params.toString()}`, {
-      signal: AbortSignal.timeout(6500)
+      signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS)
     });
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
-        const fromSnapshot = res.headers.get('X-SECOP-Data-Source') === 'snapshot';
+        const header = res.headers.get('X-SECOP-Data-Source');
+        const source = header === 'snapshot' || header === 'partial' ? header : 'live';
         const tenders = normalizeAndFilterActive(data).slice(0, limit);
-        if (!fromSnapshot) setClientCachedTenders(cacheKey, tenders);
-        return { tenders, source: fromSnapshot ? 'snapshot' : 'live' };
+        if (source === 'live') setClientCachedTenders(cacheKey, tenders);
+        return { tenders, source };
       }
-    } else if (res.status === 503) {
-      const body = await res.json().catch(() => null);
-      if (body?.code === 'SECOP_UNAVAILABLE') return { tenders: [], source: 'unavailable' };
     }
   } catch (backendError) {
     console.warn('[LicitIA API] Backend timeout o fallback directo, conectando con respaldo SODA...', backendError);
   }
 
   // 2. Conexión directa a Datos Abiertos de Colombia Compra Eficiente (SODA REST API)
-  const results: TenderDTO[] = [];
+  const secopII: TenderDTO[] = [];
+  const secopI: TenderDTO[] = [];
   const querySecopII = platform === 'all' || platform === 'SECOP_II' || modality === 'minima_cuantia';
   const querySecopI = modality !== 'minima_cuantia' && (platform === 'all' || platform === 'SECOP_I');
   let successfulSources = 0;
-  const nowIso = new Date().toISOString().slice(0, 19) + '.000';
+  const nowIso = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString().slice(0, 19) + '.000';
 
   // 2.1 Consulta a SECOP II (si platform es 'all' o 'SECOP_II')
-  if (querySecopII) {
+  const fetchSecopII = async () => {
+    if (!querySecopII) return;
     try {
       const sodaParams = new URLSearchParams();
       sodaParams.set('$limit', String(limit));
@@ -352,22 +373,23 @@ export async function fetchLiveTenders(
       if (query && query.trim()) sodaParams.set('$q', query.trim());
 
       const res = await fetch(`${SODA_SECOP2_URL}?${sodaParams.toString()}`, {
-        signal: AbortSignal.timeout(6000)
+        signal: AbortSignal.timeout(SODA_TIMEOUT_MS)
       });
       if (res.ok) {
         const rawData = await res.json();
         if (Array.isArray(rawData)) {
-          results.push(...parseRawSodaSecop2(rawData));
+          secopII.push(...parseRawSodaSecop2(rawData));
           successfulSources++;
         }
       }
     } catch (e) {
       console.warn('[SECOP II API Warning] Error consultando p6dx-8zbt:', e);
     }
-  }
+  };
 
   // 2.2 Consulta a SECOP I (si platform es 'all' o 'SECOP_I')
-  if (querySecopI) {
+  const fetchSecopI = async () => {
+    if (!querySecopI) return;
     try {
       const sodaParams1 = new URLSearchParams();
       sodaParams1.set('$limit', String(limit));
@@ -381,25 +403,32 @@ export async function fetchLiveTenders(
       if (query && query.trim()) sodaParams1.set('$q', query.trim());
 
       const res1 = await fetch(`${SODA_SECOP1_URL}?${sodaParams1.toString()}`, {
-        signal: AbortSignal.timeout(8000)
+        signal: AbortSignal.timeout(SODA_TIMEOUT_MS)
       });
       if (res1.ok) {
         const rawData1 = await res1.json();
         if (Array.isArray(rawData1)) {
-          results.push(...parseRawSodaSecop1(rawData1));
+          secopI.push(...parseRawSodaSecop1(rawData1));
           successfulSources++;
         }
       }
     } catch (e) {
       console.warn('[SECOP I API Warning] Error consultando f789-7hwg:', e);
     }
+  };
+
+  await Promise.all([fetchSecopII(), fetchSecopI()]);
+  const results: TenderDTO[] = [];
+  for (let index = 0; index < Math.max(secopII.length, secopI.length); index++) {
+    if (secopII[index]) results.push(secopII[index]);
+    if (secopI[index]) results.push(secopI[index]);
   }
 
   // Filtrar estrictamente cualquier proceso cuya fecha de cierre sea anterior a hoy o inválida
   const nowTime = new Date();
 
   const activeResults = results.filter(item => {
-    if (platform !== 'all' && item.source_platform !== platform) return false;
+    if (modality !== 'minima_cuantia' && platform !== 'all' && item.source_platform !== platform) return false;
     try {
       if (!item.closing_date) return false;
       const closeDate = new Date(item.closing_date);
@@ -409,12 +438,13 @@ export async function fetchLiveTenders(
     }
   });
 
-  if (activeResults.length === 0 && successfulSources < Number(querySecopI) + Number(querySecopII)) {
+  if (successfulSources === 0) {
     return { tenders: [], source: 'unavailable' };
   }
   const tenders = activeResults.slice(0, limit);
-  setClientCachedTenders(cacheKey, tenders);
-  return { tenders, source: 'live' };
+  const complete = successfulSources === Number(querySecopI) + Number(querySecopII);
+  if (complete) setClientCachedTenders(cacheKey, tenders);
+  return { tenders, source: complete ? 'live' : 'partial' };
 }
 
 function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
@@ -425,7 +455,9 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
   for (let idx = 0; idx < rawData.length; idx++) {
     const item = rawData[idx];
     const numConstancia = item.numero_de_constancia ? String(item.numero_de_constancia).trim() : '';
-    const rawClose = item.fecha_de_cierre || item.fecha_limite_de_presentacion || item.fecha_de_apertura_del_proceso;
+    const officialClose = item.fecha_de_cierre || item.fecha_limite_de_presentacion;
+    const todayBogota = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const rawClose = officialClose || `${todayBogota}T23:59:59-05:00`;
     
     if (!rawClose || !(new Date(rawClose) > now)) continue;
 
@@ -486,6 +518,8 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
       unspsc_codes: [unspsc],
       process_url: processUrl,
       source_platform: 'SECOP_I',
+      requires_secop_verification: !officialClose,
+      verification_notes: !officialClose ? 'Fecha de cierre pendiente de verificar en SECOP I.' : undefined,
       min_liquidity_required: minLiquidity,
       max_debt_allowed: maxDebt,
       min_smmlv_required: minSmmlv,

@@ -6,10 +6,10 @@
 
 ## Fuente SECOP y respaldo
 
-- El listado conserva plataforma, departamento, búsqueda, límite y mínima cuantía. Todo el modo `minima_cuantia` consulta SECOP II. El modo `all` consulta ambas plataformas en paralelo y ordena primero los resultados de SECOP II, igual que el cliente de origen. `status` sigue aceptándose en la URL. Las fases y los estados activos siguen definidos por plataforma.
-- Los registros se normalizan con los campos del listado actual, incluidos COP, SMMLV, UNSPSC, fechas y enlaces. Los fallos de la fuente pueden abrir el circuito tras tres intentos consecutivos. Tras 45 segundos, una petición de sondeo verifica si se puede reanudar la consulta.
-- Si la fuente falla, se usa la última captura real disponible durante 24 horas. Las respuestas de la captura incluyen `X-SECOP-Data-Source: snapshot` y las filas se marcan con `requires_secop_verification`. Si no hay captura, la API devuelve HTTP `503` y `SECOP_UNAVAILABLE`. Una consulta exitosa sin coincidencias devuelve una lista vacía.
-- `SOCRATA_APP_TOKEN` es opcional y se envía a Datos Abiertos para SECOP II. `LICITIA_SECOP_SODA_ORIGIN` permite usar una fuente de prueba en `http://127.0.0.1`.
+- El listado conserva plataforma, departamento, búsqueda, límite y mínima cuantía. Todo el modo `minima_cuantia` consulta SECOP II. El modo `all` consulta ambas plataformas en paralelo e intercala sus resultados hasta el límite solicitado. `status` sigue aceptándose en la URL.
+- Cada plataforma dispone de hasta 30 segundos para responder, con un circuito independiente que se abre tras tres fallos consecutivos y permite un sondeo después de 45 segundos. El monitor de salud incluye las métricas por plataforma.
+- Se conservan capturas independientes de cada plataforma durante 24 horas. Una respuesta con datos en vivo de una plataforma y fallos de la otra incluye `X-SECOP-Data-Source: partial`; una captura sin datos en vivo incluye `snapshot`. Las filas recuperadas se marcan con `requires_secop_verification`. Si ninguna fuente responde y no existe una captura, la API devuelve HTTP `503` y `SECOP_UNAVAILABLE`. Solo las respuestas completas en vivo se guardan en la caché de consultas.
+- `SOCRATA_APP_TOKEN` es opcional y se envía a Datos Abiertos para SECOP I y II. `LICITIA_SECOP_SODA_ORIGIN` permite usar una fuente de prueba en `http://127.0.0.1`.
 
 ## Configuración de las rutas
 
