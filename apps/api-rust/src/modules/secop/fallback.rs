@@ -9,13 +9,15 @@ use super::{SecopTender, TenderQuery, apply_limit};
 const SNAPSHOT_KEY: &str = "secop:rust_snapshot";
 const LEGACY_SNAPSHOT_KEY: &str = "secop:latest_snapshot";
 const MINIMA_SNAPSHOT_KEY: &str = "secop:minima_snapshot";
+const MINIMA_SECOP_I_SNAPSHOT: &str = "secop:minima_snapshot:SECOP_I";
 const SECOP_I_SNAPSHOT: &str = "secop:rust_snapshot:SECOP_I";
 const SECOP_II_SNAPSHOT: &str = "secop:rust_snapshot:SECOP_II";
 const TTL: u64 = 86_400;
 const REDIS_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn platform_key(query: &TenderQuery<'_>) -> &'static str {
-    if query.minima_cuantia { MINIMA_SNAPSHOT_KEY }
+    if query.minima_cuantia && query.platform == "SECOP_I" { MINIMA_SECOP_I_SNAPSHOT }
+    else if query.minima_cuantia { MINIMA_SNAPSHOT_KEY }
     else if query.platform == "SECOP_I" { SECOP_I_SNAPSHOT }
     else { SECOP_II_SNAPSHOT }
 }
@@ -50,11 +52,8 @@ pub async fn recover(local: &LocalCache, query: &TenderQuery<'_>, shared_redis: 
     let search = query.search.map(str::trim).filter(|value| !value.is_empty()).map(str::to_lowercase);
     rows.retain(|row| {
         let tender = &row.tender;
-        (if query.minima_cuantia {
-            tender.source_platform == "SECOP_II" && tender.is_minima_cuantia
-        } else {
-            !matches!(query.platform, "SECOP_I" | "SECOP_II") || tender.source_platform == query.platform
-        })
+        tender.source_platform == query.platform
+            && (!query.minima_cuantia || tender.is_minima())
             && department.as_ref().is_none_or(|value| tender.department.to_lowercase().contains(value))
             && search.as_ref().is_none_or(|value| {
                 [&tender.title, &tender.entity_name, &tender.process_number, &tender.secop_id].iter()
@@ -89,7 +88,9 @@ async fn read_snapshot(local: &LocalCache, shared_redis: bool, key: &str) -> Opt
 }
 
 async fn snapshot(local: &LocalCache, shared_redis: bool, query: &TenderQuery<'_>) -> Option<Vec<SecopTender>> {
-    let keys = if query.minima_cuantia {
+    let keys = if query.minima_cuantia && query.platform == "SECOP_I" {
+        vec![MINIMA_SECOP_I_SNAPSHOT, SECOP_I_SNAPSHOT, SNAPSHOT_KEY, LEGACY_SNAPSHOT_KEY]
+    } else if query.minima_cuantia {
         vec![MINIMA_SNAPSHOT_KEY, SECOP_II_SNAPSHOT, SNAPSHOT_KEY, LEGACY_SNAPSHOT_KEY]
     } else {
         vec![platform_key(query), SNAPSHOT_KEY, LEGACY_SNAPSHOT_KEY]
@@ -97,7 +98,12 @@ async fn snapshot(local: &LocalCache, shared_redis: bool, query: &TenderQuery<'_
     for key in keys {
         if let Some(mut rows) = read_snapshot(local, shared_redis, key).await {
             rows.retain(|row| row.tender.source_platform == query.platform
-                && (!query.minima_cuantia || row.tender.is_minima_cuantia));
+                && (!query.minima_cuantia || row.tender.is_minima()));
+            if query.minima_cuantia {
+                for row in &mut rows {
+                    row.tender.is_minima_cuantia = true;
+                }
+            }
             if !rows.is_empty() {
                 return Some(rows);
             }

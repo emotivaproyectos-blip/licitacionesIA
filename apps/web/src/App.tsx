@@ -335,6 +335,7 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [activeSector, setActiveSector] = useState<string>('todos');
   const [rawTenders, setRawTenders] = useState<TenderDTO[]>([]);
+  const [generalTenders, setGeneralTenders] = useState<TenderDTO[]>([]);
   const [tenderFeedSource, setTenderFeedSource] = useState<'live' | 'snapshot' | 'partial' | 'unavailable'>('live');
   const tenderRequest = useRef(0);
   const [isLoadingTenders, setIsLoadingTenders] = useState<boolean>(true);
@@ -720,15 +721,24 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
 
     try {
       const apiModality = modality === 'minima_cuantia' ? 'minima_cuantia' : 'all';
+      if (apiModality === 'minima_cuantia') {
+        void fetchLiveTenders(query, undefined, 35, plat, 'all').then(result => {
+          if (request === tenderRequest.current) setGeneralTenders(result.tenders);
+        }).catch(error => {
+          if (request === tenderRequest.current) console.warn('Error actualizando los contadores de modalidades:', error);
+        });
+      }
       const { tenders, source } = await fetchLiveTenders(query, undefined, 35, plat, apiModality);
       if (request !== tenderRequest.current) return;
       setRawTenders(tenders);
+      if (apiModality === 'all') setGeneralTenders(tenders);
       setTenderFeedSource(source);
       if (source === 'live') setLastSyncTime(new Date());
     } catch (err) {
       if (request !== tenderRequest.current) return;
       console.error('Error cargando licitaciones activas:', err);
       setRawTenders([]);
+      if (modality !== 'minima_cuantia') setGeneralTenders([]);
       setTenderFeedSource('unavailable');
     } finally {
       if (request === tenderRequest.current) {
@@ -1271,10 +1281,10 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
   // Licitaciones pertenecientes a la plataforma y modalidad seleccionada (para contadores de KPIs y pestañas)
   const browsingSavedTenders = modalityFilter === 'saved';
   const feedEvaluations = useMemo(() => {
-    if (tenderFeedSource === 'live' || browsingSavedTenders) return evaluatedTenders;
+    if (browsingSavedTenders) return evaluatedTenders;
     const capturedIds = new Set(rawTenders.map(t => t.id || t.secop_id || t.process_number));
     return evaluatedTenders.filter(t => capturedIds.has(t.id || t.secop_id || t.process_number));
-  }, [tenderFeedSource, browsingSavedTenders, evaluatedTenders, rawTenders]);
+  }, [browsingSavedTenders, evaluatedTenders, rawTenders]);
 
   const platformTenders = useMemo(() => {
     return feedEvaluations.filter(t => {
@@ -1287,11 +1297,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       }
       if (platformFilter !== 'all' && t.source_platform !== platformFilter) return false;
       if (modalityFilter === 'minima_cuantia') {
-        const isMin = Boolean(
-          t.is_minima_cuantia ||
-          (t.contract_type && t.contract_type.toLowerCase().includes('mínima')) ||
-          (t.modalidad_de_contratacion && t.modalidad_de_contratacion.toLowerCase().includes('mínima'))
-        );
+        const isMin = getRupExemptModality(t) === 'minima_cuantia';
         if (!isMin) return false;
       }
       return true;
@@ -1317,11 +1323,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
         // 3. Filtro de modalidad
         const text = `${t.contract_type || ''} ${t.modalidad_de_contratacion || ''}`.toLowerCase();
         if (modalityFilter === 'minima_cuantia') {
-          const isMin = Boolean(
-            t.is_minima_cuantia ||
-            text.includes('mínima') ||
-            text.includes('minima')
-          );
+          const isMin = getRupExemptModality(t) === 'minima_cuantia';
           if (!isMin) return false;
         } else if (modalityFilter === 'menor_cuantia') {
           if (!text.includes('menor cuantía') && !text.includes('menor cuantia') && !text.includes('abreviada')) return false;
@@ -1351,19 +1353,20 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     let minima = 0;
     let menor = 0;
     let licitacion = 0;
-    feedEvaluations.forEach(t => {
+    generalTenders.forEach(t => {
       const text = `${t.contract_type || ''} ${t.modalidad_de_contratacion || ''}`.toLowerCase();
-      if (t.is_minima_cuantia || text.includes('mínima') || text.includes('minima')) minima++;
+      if (getRupExemptModality(t) === 'minima_cuantia') minima++;
       else if (text.includes('menor cuantía') || text.includes('menor cuantia') || text.includes('abreviada')) menor++;
       else if (text.includes('licitación') || text.includes('licitacion') || text.includes('pública') || text.includes('publica')) licitacion++;
     });
     return {
-      all: feedEvaluations.length,
-      minimaCuantia: minima,
+      all: generalTenders.length,
+      minimaCuantia: modalityFilter === 'minima_cuantia' && !isLoadingTenders
+        ? rawTenders.filter(t => getRupExemptModality(t) === 'minima_cuantia').length : minima,
       menorCuantia: menor,
       licitacionPublica: licitacion
     };
-  }, [feedEvaluations]);
+  }, [generalTenders, rawTenders, modalityFilter, isLoadingTenders]);
 
   // Lista ordenada de licitaciones según el selector de ordenamiento
   const sortedAndFilteredTenders = useMemo(() => {
@@ -1398,9 +1401,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
   // Manejo de cambio de modalidad (el useEffect ejecuta la carga sin duplicados)
   const handleModalityChange = (mod: ModalityOption) => {
     setModalityFilter(mod);
-    if (mod === 'minima_cuantia' && platformFilter === 'SECOP_I') {
-      setPlatformFilter('SECOP_II');
-    }
   };
 
   const formLiquidity = formCompany.current_liabilities > 0 

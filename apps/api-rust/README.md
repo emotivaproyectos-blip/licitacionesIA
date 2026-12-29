@@ -6,7 +6,7 @@
 
 ## Fuente SECOP y respaldo
 
-- El listado conserva plataforma, departamento, búsqueda, límite y mínima cuantía. Todo el modo `minima_cuantia` consulta SECOP II. El modo `all` consulta ambas plataformas en paralelo e intercala sus resultados hasta el límite solicitado. `status` sigue aceptándose en la URL.
+- El listado conserva plataforma, departamento, búsqueda, límite y mínima cuantía. El modo `minima_cuantia` del listado consulta la plataforma seleccionada o ambas cuando `platform=all`. El modo `all` consulta las dos plataformas en paralelo e intercala sus resultados hasta el límite solicitado. `status` sigue aceptándose en la URL.
 - Cada plataforma dispone de hasta 30 segundos para responder, con un circuito independiente que se abre tras tres fallos consecutivos y permite un sondeo después de 45 segundos. El monitor de salud incluye las métricas por plataforma.
 - Se conservan capturas independientes de cada plataforma durante 24 horas. Una respuesta con datos en vivo de una plataforma y fallos de la otra incluye `X-SECOP-Data-Source: partial`; una captura sin datos en vivo incluye `snapshot`. Las filas recuperadas se marcan con `requires_secop_verification`. Si ninguna fuente responde y no existe una captura, la API devuelve HTTP `503` y `SECOP_UNAVAILABLE`. Solo las respuestas completas en vivo se guardan en la caché de consultas.
 - `SOCRATA_APP_TOKEN` es opcional y se envía a Datos Abiertos para SECOP I y II. `LICITIA_SECOP_SODA_ORIGIN` permite usar una fuente de prueba en `http://127.0.0.1`.

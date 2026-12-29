@@ -8,6 +8,7 @@ import {
   formatProcurementDescription, 
   formatEntityName 
 } from '../lib/procurementTextFormatter';
+import { getRupExemptModality } from './procurementModalities';
 
 export interface TenderDTO {
   id: string;
@@ -344,8 +345,8 @@ async function requestLiveTenders(
   // 2. Conexión directa a Datos Abiertos de Colombia Compra Eficiente (SODA REST API)
   const secopII: TenderDTO[] = [];
   const secopI: TenderDTO[] = [];
-  const querySecopII = platform === 'all' || platform === 'SECOP_II' || modality === 'minima_cuantia';
-  const querySecopI = modality !== 'minima_cuantia' && (platform === 'all' || platform === 'SECOP_I');
+  const querySecopII = platform === 'all' || platform === 'SECOP_II';
+  const querySecopI = platform === 'all' || platform === 'SECOP_I';
   let successfulSources = 0;
   const nowIso = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString().slice(0, 19) + '.000';
 
@@ -398,6 +399,9 @@ async function requestLiveTenders(
       const whereClauses1 = [
         "estado_del_proceso in ('Convocado', 'Publicado', 'En proceso', 'Presentación de ofertas', 'Abierto')"
       ];
+      if (modality === 'minima_cuantia') {
+        whereClauses1.push("modalidad_de_contratacion in ('Contratación Mínima Cuantía', 'Contratación mínima cuantía', 'Contratacion Minima Cuantia', 'Mínima Cuantía', 'Mínima cuantía', 'Minima Cuantia', 'Minima cuantia')");
+      }
       if (department && department.trim()) whereClauses1.push(`departamento_entidad='${department.trim().replace(/'/g, "''")}'`);
       sodaParams1.set('$where', whereClauses1.join(' AND '));
       if (query && query.trim()) sodaParams1.set('$q', query.trim());
@@ -428,7 +432,8 @@ async function requestLiveTenders(
   const nowTime = new Date();
 
   const activeResults = results.filter(item => {
-    if (modality !== 'minima_cuantia' && platform !== 'all' && item.source_platform !== platform) return false;
+    if (platform !== 'all' && item.source_platform !== platform) return false;
+    if (modality === 'minima_cuantia' && getRupExemptModality(item) !== 'minima_cuantia') return false;
     try {
       if (!item.closing_date) return false;
       const closeDate = new Date(item.closing_date);
@@ -493,6 +498,7 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
     const minSmmlv = Number(Math.max(50, valSmmlv * 0.7).toFixed(1));
 
     const rawStatus = item.estado_del_proceso || item.fase || 'Convocado / En Ofertas';
+    const officialModality = item.modalidad_de_contratacion || item.tipo_de_proceso || item.tipo_de_contrato;
     
     // Obtener la URL oficial del proceso en SECOP I
     const directUrl = item.ruta_proceso_en_secop_i?.url || item.urlproceso || (numConstancia ? `https://www.contratos.gov.co/consultas/detalleProceso.do?numConstancia=${encodeURIComponent(numConstancia)}` : undefined);
@@ -506,7 +512,7 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
       entity_nit: item.nit_de_la_entidad || item.nit_entidad,
       title,
       description: formatProcurementDescription(item.detalle_del_objeto_a_contratar || item.objeto_a_contratar || title),
-      contract_type: item.modalidad_de_contratacion || item.tipo_de_proceso || item.tipo_de_contrato || 'Selección Abreviada SECOP I',
+      contract_type: officialModality || 'Contratación SECOP I',
       budget_cop: valCop,
       budget_smmlv: valSmmlv,
       department: item.departamento_entidad || item.departamento || 'Colombia',
@@ -518,6 +524,8 @@ function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
       unspsc_codes: [unspsc],
       process_url: processUrl,
       source_platform: 'SECOP_I',
+      modalidad_de_contratacion: officialModality,
+      is_minima_cuantia: getRupExemptModality({ modalidad_de_contratacion: officialModality }) === 'minima_cuantia',
       requires_secop_verification: !officialClose,
       verification_notes: !officialClose ? 'Fecha de cierre pendiente de verificar en SECOP I.' : undefined,
       min_liquidity_required: minLiquidity,

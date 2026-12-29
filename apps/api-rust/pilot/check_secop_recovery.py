@@ -21,6 +21,7 @@ def main():
     fixtures = fixture_rows()
     failures = set()
     delayed = True
+    empty_secop_ii_minima = False
 
     class Source(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -31,8 +32,15 @@ def main():
             if dataset in failures:
                 self.send_error(503)
                 return
-            limit = int(parse_qs(url.query)["$limit"][0])
-            rows = fixtures[dataset][:limit]
+            params = parse_qs(url.query)
+            limit = int(params["$limit"][0])
+            rows = fixtures[dataset]
+            condition = params["$where"][0]
+            if "modalidad_de_contratacion" in condition:
+                rows = [row for row in rows if "mínima cuantía" in row["modalidad_de_contratacion"].lower()]
+                if dataset == SECOP_II and empty_secop_ii_minima:
+                    rows = []
+            rows = rows[:limit]
             payload = json.dumps(rows).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -56,6 +64,23 @@ def main():
             assert response.headers.get("x-secop-data-source") is None
             assert {row["source_platform"] for row in response.json()} == {"SECOP_I", "SECOP_II"}
             delayed = False
+
+            # The general dashboard includes minima from SECOP I. Selecting the modality
+            # must still return them when SECOP II has no matching active opportunities.
+            empty_secop_ii_minima = True
+            params = {"limit": 12, "modality": "minima_cuantia"}
+            response = client.get(url, params=params)
+            response.raise_for_status()
+            assert response.headers.get("x-secop-data-source") is None
+            assert response.json() and all(row["source_platform"] == "SECOP_I" and row["is_minima_cuantia"] for row in response.json())
+            assert client.get(url, params={**params, "platform": "SECOP_I"}).json() == response.json()
+            assert client.get(url, params={**params, "platform": "SECOP_II"}).json() == []
+            empty_secop_ii_minima = False
+            response = client.get(url, params=params)
+            assert response.status_code == 200 and response.headers.get("x-secop-data-source") is None
+            assert {row["source_platform"] for row in response.json()} == {"SECOP_I", "SECOP_II"}
+            assert all(row["is_minima_cuantia"] for row in response.json())
+
             failures.add(SECOP_I)
             for _ in range(3):
                 response = client.get(url, params={"limit": 12})
@@ -78,7 +103,7 @@ def main():
             response.raise_for_status()
             assert response.headers["x-secop-data-source"] == "snapshot"
             assert response.json() and all(row["requires_secop_verification"] for row in response.json())
-        print("Slow live sources, mixed results, isolated failure and marked snapshots verified.")
+        print("Slow live sources, minima for both platforms, isolated failure and marked snapshots verified.")
     finally:
         source.shutdown()
         source.server_close()

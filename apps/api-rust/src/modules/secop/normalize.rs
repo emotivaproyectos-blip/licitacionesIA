@@ -10,6 +10,11 @@ pub type Row = Map<String, Value>;
 
 const SMMLV_2026: f64 = 1_400_000.0;
 
+pub(super) fn is_minima_modality(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    lower.contains("mínima") || lower.contains("minima")
+}
+
 pub fn secop_i(rows: &[Row], now: DateTime) -> Vec<SecopTender> {
     let mut seen = HashSet::new();
     rows.iter()
@@ -44,6 +49,7 @@ pub fn secop_i(rows: &[Row], now: DateTime) -> Vec<SecopTender> {
             let unspsc = unspsc_digits(&scalar(row, &["id_clase", "id_familia", "codigo_principal_de_categoria"])
                 .unwrap_or_default());
             let process_url = secop_i_url(row.get("ruta_proceso_en_secop_i"), &secop_id);
+            let modality = text(row, &["modalidad_de_contratacion"]);
             let official_close = text(row, &["fecha_de_cierre", "fecha_limite_de_presentacion"]);
             if official_close.is_some_and(|value| value.parse::<DateTime>().is_ok_and(|date| date <= now)) {
                 return None;
@@ -61,7 +67,7 @@ pub fn secop_i(rows: &[Row], now: DateTime) -> Vec<SecopTender> {
                         .unwrap_or("Entidad Pública").trim().into(),
                     description: Some(title.clone()),
                     title,
-                    contract_type: Some(text(row, &["modalidad_de_contratacion"]).unwrap_or("Contratación SECOP I").into()),
+                    contract_type: Some(modality.unwrap_or("Contratación SECOP I").into()),
                     budget_cop,
                     budget_smmlv: smmlv(budget_cop),
                     department: location(row, "departamento_entidad"),
@@ -74,8 +80,8 @@ pub fn secop_i(rows: &[Row], now: DateTime) -> Vec<SecopTender> {
                     unspsc_codes: vec![if unspsc.is_empty() { "80101500".into() } else { unspsc }],
                     process_url: Some(process_url),
                     source_platform: "SECOP_I".into(),
-                    modalidad_de_contratacion: None,
-                    is_minima_cuantia: false,
+                    modalidad_de_contratacion: modality.map(str::to_owned),
+                    is_minima_cuantia: modality.is_some_and(is_minima_modality),
                     is_time_unspecified: false,
                     requires_secop_verification: official_close.is_none(),
                 },

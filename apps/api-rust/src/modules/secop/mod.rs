@@ -60,6 +60,11 @@ pub struct Tender {
 }
 
 impl Tender {
+    fn is_minima(&self) -> bool {
+        self.is_minima_cuantia || [&self.modalidad_de_contratacion, &self.contract_type]
+            .into_iter().flatten().any(|value| normalize::is_minima_modality(value))
+    }
+
     fn matches_process(&self, reference: &str) -> bool {
         self.process_number.trim().to_lowercase() == reference
             || self.secop_id.eq_ignore_ascii_case(reference)
@@ -163,7 +168,7 @@ impl SecopSource {
         if query.limit == 0 {
             return Ok(TenderFeed { rows: Vec::new(), source: FeedSource::Live });
         }
-        if query.minima_cuantia || query.platform == "SECOP_II" {
+        if query.platform == "SECOP_II" {
             return self.fetch_platform(query, "SECOP_II").await.ok_or(SecopUnavailable);
         }
         if query.platform == "SECOP_I" {
@@ -185,7 +190,7 @@ impl SecopSource {
         let first = first.map_or_else(Vec::new, |feed| feed.rows);
         let mut rows = interleave(second, first);
         apply_limit(&mut rows, query.limit);
-        if source == FeedSource::Live && !rows.is_empty()
+        if source == FeedSource::Live && !rows.is_empty() && !query.minima_cuantia
             && query.search.is_none_or(|value| value.trim().is_empty())
             && query.department.is_none_or(|value| value.trim().is_empty()) {
             fallback::remember_combined(&self.local_cache, &rows, self.shared_redis).await;
@@ -237,6 +242,9 @@ impl SecopSource {
             let outcome = if live.is_some() { Outcome::Live } else { Outcome::Failed };
             self.circuit(platform).finish(attempt, outcome, Instant::now());
             if let Some(mut rows) = live {
+                if query.minima_cuantia {
+                    rows.retain(|row| row.tender.is_minima());
+                }
                 if !query.minima_cuantia {
                     apply_limit(&mut rows, query.limit);
                 }
@@ -251,9 +259,13 @@ impl SecopSource {
     }
 
     async fn secop_i(&self, query: &TenderQuery<'_>, now: DateTime, limit: i64) -> Option<Vec<SecopTender>> {
+        let mut conditions = "estado_del_proceso in ('Convocado', 'Publicado', 'En proceso', 'Presentación de ofertas', 'Abierto')".to_owned();
+        if query.minima_cuantia {
+            conditions.push_str(" AND modalidad_de_contratacion in ('Contratación Mínima Cuantía', 'Contratación mínima cuantía', 'Contratacion Minima Cuantia', 'Mínima Cuantía', 'Mínima cuantía', 'Minima Cuantia', 'Minima cuantia')");
+        }
         let rows = self.request_rows(
             SECOP_I_DATASET, query, limit, "fecha_de_cargue_en_el_secop DESC",
-            "estado_del_proceso in ('Convocado', 'Publicado', 'En proceso', 'Presentación de ofertas', 'Abierto')".into(),
+            conditions,
         ).await?;
         Some(normalize::secop_i(&rows, now))
     }
