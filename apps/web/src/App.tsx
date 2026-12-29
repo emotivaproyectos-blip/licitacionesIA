@@ -1717,12 +1717,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
             </p>
           )}
 
-          {!isLoadingTenders && !browsingSavedTenders && tenderFeedSource === 'partial' && (
-            <p role="status" className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-200">
-              Una plataforma SECOP tarda en responder. Mostramos los resultados disponibles y volveremos a consultar automáticamente.
-            </p>
-          )}
-
           {/* BARRA DE RESULTADOS Y SELECTOR DE VISTA */}
           <ResultsControlBar
             totalResults={sortedAndFilteredTenders.length}
