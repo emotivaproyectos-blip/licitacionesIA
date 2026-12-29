@@ -65,6 +65,16 @@ impl Tender {
             .into_iter().flatten().any(|value| normalize::is_minima_modality(value))
     }
 
+    fn matches_modality(&self, modality: TenderModality) -> bool {
+        let text = self.modalidad_de_contratacion.as_deref().or(self.contract_type.as_deref()).unwrap_or("").to_lowercase();
+        match modality {
+            TenderModality::All => true,
+            TenderModality::Minima => self.is_minima(),
+            TenderModality::Menor => text.contains("menor cuantía") || text.contains("menor cuantia"),
+            TenderModality::Licitacion => text.starts_with("licitación pública") || text.starts_with("licitacion publica"),
+        }
+    }
+
     fn matches_process(&self, reference: &str) -> bool {
         self.process_number.trim().to_lowercase() == reference
             || self.secop_id.eq_ignore_ascii_case(reference)
@@ -93,17 +103,51 @@ pub struct SecopSource {
     secop_ii_circuit: Arc<Mutex<Circuit>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TenderModality {
+    All,
+    Minima,
+    Menor,
+    Licitacion,
+}
+
+impl TenderModality {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or("").to_ascii_lowercase().as_str() {
+            "minima_cuantia" => Self::Minima,
+            "menor_cuantia" => Self::Menor,
+            "licitacion_publica" => Self::Licitacion,
+            value if value.contains("minima") => Self::Minima,
+            _ => Self::All,
+        }
+    }
+
+    fn condition(self, platform: &str) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Minima if platform == "SECOP_I" => Some("modalidad_de_contratacion in ('Contratación Mínima Cuantía', 'Contratación mínima cuantía', 'Contratacion Minima Cuantia', 'Mínima Cuantía', 'Mínima cuantía', 'Minima Cuantia', 'Minima cuantia')"),
+            Self::Minima => Some("modalidad_de_contratacion in ('Mínima cuantía', 'Minima cuantia', 'Mínima Cuantía')"),
+            Self::Menor if platform == "SECOP_I" => Some("id_modalidad = '11'"),
+            Self::Menor => Some("modalidad_de_contratacion in ('Selección Abreviada de Menor Cuantía', 'Selección abreviada de menor cuantía', 'Selección Abreviada Menor Cuantía', 'Selección abreviada menor cuantía', 'Seleccion Abreviada de Menor Cuantia', 'Seleccion Abreviada Menor Cuantia', 'Seleccion Abreviada Menor Cuantia Sin Manifestacion Interes', 'Selección Abreviada de Menor Cuantía Sin Manifestación de Interés')"),
+            Self::Licitacion if platform == "SECOP_I" => Some("id_modalidad = '1'"),
+            Self::Licitacion => Some("modalidad_de_contratacion in ('Licitación Pública', 'Licitación pública', 'Licitacion Publica', 'Licitacion publica', 'Licitación pública Obra Publica', 'Licitación Pública Obra Pública', 'Licitación Pública Acuerdo Marco de Precios')"),
+        }
+    }
+}
+
 pub struct TenderQuery<'a> {
     pub limit: i64,
     pub department: Option<&'a str>,
     pub search: Option<&'a str>,
     pub platform: &'a str,
-    pub minima_cuantia: bool,
+    pub modality: TenderModality,
+    pub offset: Option<i64>,
 }
 
 pub(crate) struct TenderFeed {
     pub rows: Vec<SecopTender>,
     pub source: FeedSource,
+    pub next_offset: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,7 +210,7 @@ impl SecopSource {
 
     pub(crate) async fn fetch(&self, query: &TenderQuery<'_>) -> Result<TenderFeed, SecopUnavailable> {
         if query.limit == 0 {
-            return Ok(TenderFeed { rows: Vec::new(), source: FeedSource::Live });
+            return Ok(TenderFeed { rows: Vec::new(), source: FeedSource::Live, next_offset: None });
         }
         if query.platform == "SECOP_II" {
             return self.fetch_platform(query, "SECOP_II").await.ok_or(SecopUnavailable);
@@ -190,12 +234,12 @@ impl SecopSource {
         let first = first.map_or_else(Vec::new, |feed| feed.rows);
         let mut rows = interleave(second, first);
         apply_limit(&mut rows, query.limit);
-        if source == FeedSource::Live && !rows.is_empty() && !query.minima_cuantia
+        if source == FeedSource::Live && !rows.is_empty() && query.modality == TenderModality::All
             && query.search.is_none_or(|value| value.trim().is_empty())
             && query.department.is_none_or(|value| value.trim().is_empty()) {
             fallback::remember_combined(&self.local_cache, &rows, self.shared_redis).await;
         }
-        Ok(TenderFeed { rows, source })
+        Ok(TenderFeed { rows, source, next_offset: None })
     }
 
     async fn fetch_minima(&self, limit: i64, department: Option<&str>, search: Option<&str>) -> Result<TenderFeed, SecopUnavailable> {
@@ -204,7 +248,8 @@ impl SecopSource {
             department,
             search,
             platform: "SECOP_II",
-            minima_cuantia: true,
+            modality: TenderModality::Minima,
+            offset: None,
         };
         self.fetch(&query).await
     }
@@ -220,7 +265,8 @@ impl SecopSource {
             department: None,
             search: Some(search),
             platform: "all",
-            minima_cuantia: false,
+            modality: TenderModality::All,
+            offset: None,
         };
 
         // SODA searches all text columns. A mention in another process is insufficient.
@@ -241,54 +287,54 @@ impl SecopSource {
             };
             let outcome = if live.is_some() { Outcome::Live } else { Outcome::Failed };
             self.circuit(platform).finish(attempt, outcome, Instant::now());
-            if let Some(mut rows) = live {
-                if query.minima_cuantia {
-                    rows.retain(|row| row.tender.is_minima());
-                }
-                if !query.minima_cuantia {
-                    apply_limit(&mut rows, query.limit);
-                }
-                if !rows.is_empty() {
+            if let Some((mut rows, raw_count)) = live {
+                rows.retain(|row| row.tender.matches_modality(query.modality));
+                apply_limit(&mut rows, query.limit);
+                if !rows.is_empty() && query.offset.unwrap_or(0) == 0 {
                     fallback::remember(&self.local_cache, &rows, self.shared_redis, &query).await;
                 }
-                return Some(TenderFeed { rows, source: FeedSource::Live });
+                let next_offset = query.offset.and_then(|offset| {
+                    (raw_count as i64 >= query.limit).then(|| offset.saturating_add(raw_count as i64))
+                });
+                return Some(TenderFeed { rows, source: FeedSource::Live, next_offset });
             }
         };
+        if query.offset.unwrap_or(0) > 0 { return None; }
         let rows = fallback::recover(&self.local_cache, &query, self.shared_redis).await?;
-        Some(TenderFeed { rows, source: FeedSource::Snapshot })
+        Some(TenderFeed { rows, source: FeedSource::Snapshot, next_offset: None })
     }
 
-    async fn secop_i(&self, query: &TenderQuery<'_>, now: DateTime, limit: i64) -> Option<Vec<SecopTender>> {
-        let mut conditions = "estado_del_proceso in ('Convocado', 'Publicado', 'En proceso', 'Presentación de ofertas', 'Abierto')".to_owned();
-        if query.minima_cuantia {
-            conditions.push_str(" AND modalidad_de_contratacion in ('Contratación Mínima Cuantía', 'Contratación mínima cuantía', 'Contratacion Minima Cuantia', 'Mínima Cuantía', 'Mínima cuantía', 'Minima Cuantia', 'Minima cuantia')");
-        }
+    async fn secop_i(&self, query: &TenderQuery<'_>, now: DateTime, limit: i64) -> Option<(Vec<SecopTender>, usize)> {
+        let conditions = "estado_del_proceso in ('Convocado', 'Publicado', 'En proceso', 'Presentación de ofertas', 'Abierto')".to_owned();
+        let order = if query.offset.is_some() { "fecha_de_cargue_en_el_secop DESC, numero_de_constancia DESC, uid DESC" } else { "fecha_de_cargue_en_el_secop DESC" };
         let rows = self.request_rows(
-            SECOP_I_DATASET, query, limit, "fecha_de_cargue_en_el_secop DESC",
+            SECOP_I_DATASET, query, limit, order,
             conditions,
         ).await?;
-        Some(normalize::secop_i(&rows, now))
+        Some((normalize::secop_i(&rows, now), rows.len()))
     }
 
-    async fn secop_ii(&self, query: &TenderQuery<'_>, now: DateTime) -> Option<Vec<SecopTender>> {
+    async fn secop_ii(&self, query: &TenderQuery<'_>, now: DateTime) -> Option<(Vec<SecopTender>, usize)> {
         let cutoff = now.strftime("%Y-%m-%dT%H:%M:%S.000");
-        let mut conditions = format!(concat!(
+        let conditions = format!(concat!(
             "fecha_de_recepcion_de > '{}'",
             " AND fase in ('Presentación de oferta', 'Fase de ofertas', 'Presentación de observaciones')",
             " AND estado_del_procedimiento in ('Publicado', 'En proceso', 'Presentación de ofertas', 'Abierto')",
             " AND fecha_de_publicacion_del is not null",
         ), cutoff);
-        if query.minima_cuantia {
-            conditions.push_str(" AND modalidad_de_contratacion in ('Mínima cuantía', 'Minima cuantia', 'Mínima Cuantía')");
-        }
+        let order = if query.offset.is_some() { "fecha_de_publicacion_del DESC, id_del_proceso DESC, :id DESC" } else { "fecha_de_publicacion_del DESC, id_del_proceso DESC" };
         let rows = self.request_rows(
-            SECOP_II_DATASET, query, query.limit, "fecha_de_publicacion_del DESC, id_del_proceso DESC", conditions,
+            SECOP_II_DATASET, query, query.limit, order, conditions,
         ).await?;
-        Some(normalize::secop_ii(&rows, now))
+        Some((normalize::secop_ii(&rows, now), rows.len()))
     }
 
     async fn request_rows(&self, dataset: &str, query: &TenderQuery<'_>, limit: i64, order: &str,
                           mut conditions: String) -> Option<Vec<normalize::Row>> {
+        if let Some(condition) = query.modality.condition(query.platform) {
+            conditions.push_str(" AND ");
+            conditions.push_str(condition);
+        }
         if let Some(department) = query.department.map(str::trim).filter(|department| !department.is_empty()) {
             conditions.push_str(" AND departamento_entidad='");
             conditions.push_str(&department.replace('\'', "''"));
@@ -298,6 +344,9 @@ impl SecopSource {
         url.set_path(dataset);
         url.query_pairs_mut().append_pair("$limit", &limit.to_string())
             .append_pair("$where", &conditions).append_pair("$order", order);
+        if let Some(offset) = query.offset {
+            url.query_pairs_mut().append_pair("$offset", &offset.to_string());
+        }
         if let Some(search) = query.search.map(str::trim).filter(|search| !search.is_empty()) {
             url.query_pairs_mut().append_pair("$q", search);
         }

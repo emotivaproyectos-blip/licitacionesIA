@@ -9,7 +9,7 @@ use url::form_urlencoded;
 
 use crate::core::{operator::RequireOperator, query::parse_limit, rate_limiter::RateLimiter};
 use super::feed_cache::{self, Feed};
-use super::{FeedSource, SecopSource, SecopTender, TenderQuery};
+use super::{FeedSource, SecopSource, SecopTender, TenderModality, TenderQuery};
 
 pub(crate) const SECOP_DATA_SOURCE: HeaderName = HeaderName::from_static("x-secop-data-source");
 
@@ -108,7 +108,8 @@ async fn live_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
         department: query.get("department").map(AsRef::as_ref),
         search: query.get("q").map(AsRef::as_ref),
         platform: &query["platform"],
-        minima_cuantia: false,
+        modality: TenderModality::All,
+        offset: None,
     };
     let source_query = form_urlencoded::Serializer::new(String::new())
         .extend_pairs(&query)

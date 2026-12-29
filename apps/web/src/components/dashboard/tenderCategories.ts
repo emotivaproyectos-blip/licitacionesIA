@@ -3,6 +3,8 @@
  * según la referencia gráfica aprobada para Emotiva LicitIA.
  */
 
+import { matchesTenderModality } from '../../services/procurementModalities';
+
 export interface TenderCategoryInfo {
   category: string;
   tags: string[];
@@ -102,8 +104,9 @@ export function getTenderCategoryVisual(tender: {
  */
 export function getModalitySemanticBadge(modalityText: string, isMinimaCuantia: boolean = false) {
   const norm = (modalityText || '').toLowerCase();
+  const modality = { modalidad_de_contratacion: modalityText, is_minima_cuantia: isMinimaCuantia };
 
-  if (isMinimaCuantia || norm.includes('minima') || norm.includes('mínima')) {
+  if (matchesTenderModality(modality, 'minima_cuantia')) {
     return {
       label: 'MÍNIMA CUANTÍA',
       className: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
@@ -112,7 +115,7 @@ export function getModalitySemanticBadge(modalityText: string, isMinimaCuantia: 
     };
   }
 
-  if (norm.includes('menor cuantía') || norm.includes('menor cuantia') || norm.includes('abreviada')) {
+  if (matchesTenderModality(modality, 'menor_cuantia')) {
     return {
       label: 'MENOR CUANTÍA',
       className: 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-800',
@@ -121,7 +124,7 @@ export function getModalitySemanticBadge(modalityText: string, isMinimaCuantia: 
     };
   }
 
-  if (norm.includes('licitacion') || norm.includes('licitación') || norm.includes('pública') || norm.includes('publica')) {
+  if (matchesTenderModality(modality, 'licitacion_publica')) {
     return {
       label: 'LICITACIÓN PÚBLICA',
       className: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800',

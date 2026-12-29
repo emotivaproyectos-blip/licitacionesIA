@@ -15,12 +15,6 @@ export type ModalityOption = 'all' | 'minima_cuantia' | 'menor_cuantia' | 'licit
 export interface ModalityFiltersBarProps {
   selectedModality: ModalityOption;
   onSelectModality: (modality: ModalityOption) => void;
-  counts: {
-    all: number;
-    minimaCuantia: number;
-    menorCuantia: number;
-    licitacionPublica: number;
-  };
   // Filtros secundarios para "Más filtros"
   platformFilter: 'all' | 'SECOP_I' | 'SECOP_II';
   onPlatformChange: (p: 'all' | 'SECOP_I' | 'SECOP_II') => void;
@@ -35,7 +29,6 @@ export interface ModalityFiltersBarProps {
 export function ModalityFiltersBar({
   selectedModality,
   onSelectModality,
-  counts,
   platformFilter,
   onPlatformChange,
   matchFilter,
@@ -86,13 +79,6 @@ export function ModalityFiltersBar({
         >
           <Layers className="w-3.5 h-3.5" />
           <span>Todas</span>
-          <span className={`text-[11px] px-1.5 py-0.2 rounded-full font-bold ${
-            selectedModality === 'all'
-              ? 'bg-white/20 text-white'
-              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-          }`}>
-            {counts.all}
-          </span>
         </button>
 
         {/* 2. MÍNIMA CUANTÍA */}
@@ -107,9 +93,6 @@ export function ModalityFiltersBar({
         >
           <div className="w-2 h-2 rounded-full bg-emerald-500"></div>
           <span>Mínima Cuantía</span>
-          <span className="text-[11px] px-1.5 py-0.2 rounded-full font-bold bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300">
-            {counts.minimaCuantia}
-          </span>
         </button>
 
         {/* 3. MENOR CUANTÍA */}
@@ -124,9 +107,6 @@ export function ModalityFiltersBar({
         >
           <div className="w-2 h-2 rounded-full bg-purple-500"></div>
           <span>Menor Cuantía</span>
-          <span className="text-[11px] px-1.5 py-0.2 rounded-full font-bold bg-purple-100 dark:bg-purple-900/40 text-purple-800 dark:text-purple-300">
-            {counts.menorCuantia}
-          </span>
         </button>
 
         {/* 4. LICITACIÓN PÚBLICA */}
@@ -141,9 +121,6 @@ export function ModalityFiltersBar({
         >
           <div className="w-2 h-2 rounded-full bg-amber-500"></div>
           <span>Licitación Pública</span>
-          <span className="text-[11px] px-1.5 py-0.2 rounded-full font-bold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
-            {counts.licitacionPublica}
-          </span>
         </button>
 
         {/* 5. BOTÓN "MÁS FILTROS" */}

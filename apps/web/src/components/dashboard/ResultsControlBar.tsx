@@ -6,6 +6,8 @@ export type ViewMode = 'grid' | 'list';
 
 export interface ResultsControlBarProps {
   totalResults: number;
+  isLoading?: boolean;
+  unavailable?: boolean;
   currentSort: SortOption;
   onSortChange: (sort: SortOption) => void;
   viewMode: ViewMode;
@@ -14,6 +16,8 @@ export interface ResultsControlBarProps {
 
 export function ResultsControlBar({
   totalResults,
+  isLoading = false,
+  unavailable = false,
   currentSort,
   onSortChange,
   viewMode,
@@ -22,14 +26,22 @@ export function ResultsControlBar({
   return (
     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-2 border-b border-[#E4EAF3] dark:border-slate-800">
       
-      {/* 1. CONTADOR DE OPORTUNIDADES ENCONTRADAS */}
-      <div className="flex items-center gap-2">
-        <span className="text-base sm:text-lg font-bold text-[#0B1739] dark:text-white">
-          {totalResults}
-        </span>
-        <span className="text-sm font-medium text-[#64748B] dark:text-slate-400">
-          oportunidades encontradas
-        </span>
+      {/* Resultados de la consulta actual */}
+      <div role="status" className="flex items-center gap-2">
+        {isLoading ? (
+          <span className="text-sm font-medium text-[#64748B] dark:text-slate-400">Consultando SECOP...</span>
+        ) : unavailable ? (
+          <span className="text-sm font-medium text-[#64748B] dark:text-slate-400">Consulta no disponible</span>
+        ) : (
+          <>
+            <span className="text-base sm:text-lg font-bold text-[#0B1739] dark:text-white">
+              {totalResults}
+            </span>
+            <span className="text-sm font-medium text-[#64748B] dark:text-slate-400">
+              {totalResults === 1 ? 'oportunidad mostrada' : 'oportunidades mostradas'}
+            </span>
+          </>
+        )}
       </div>
 
       {/* 2. ORDENAMIENTO Y SELECTOR DE VISTA */}

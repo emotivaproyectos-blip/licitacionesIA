@@ -19,6 +19,13 @@ def main():
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     fixtures = fixture_rows()
+    for dataset, label in ((SECOP_I, "Selección Abreviada de Menor Cuantía (Ley 1150 de 2007)"), (SECOP_II, "Selección Abreviada de Menor Cuantía")):
+        template = fixtures[dataset][-1]
+        id_field = "numero_de_constancia" if dataset == SECOP_I else "id_del_proceso"
+        for modality, prefix in ((label, "MENOR"), ("Licitación Pública", "LICIT")):
+            for index in range(42):
+                identifier = f"26-13-{prefix}-{index}" if dataset == SECOP_I else f"CO1.REQ.{prefix}.{index}"
+                fixtures[dataset].append({**template, id_field: identifier, "modalidad_de_contratacion": modality})
     failures = set()
     delayed = True
     empty_secop_ii_minima = False
@@ -36,11 +43,17 @@ def main():
             limit = int(params["$limit"][0])
             rows = fixtures[dataset]
             condition = params["$where"][0]
-            if "modalidad_de_contratacion" in condition:
-                rows = [row for row in rows if "mínima cuantía" in row["modalidad_de_contratacion"].lower()]
-                if dataset == SECOP_II and empty_secop_ii_minima:
-                    rows = []
-            rows = rows[:limit]
+            if "modalidad_de_contratacion" in condition or "id_modalidad" in condition:
+                if "Menor Cuantía" in condition or "id_modalidad = '11'" in condition:
+                    rows = [row for row in rows if "menor cuantía" in row["modalidad_de_contratacion"].lower()]
+                elif "Licitación Pública" in condition or "id_modalidad = '1'" in condition:
+                    rows = [row for row in rows if row["modalidad_de_contratacion"].lower().startswith("licitación pública")]
+                else:
+                    rows = [row for row in rows if "mínima cuantía" in row["modalidad_de_contratacion"].lower()]
+                    if dataset == SECOP_II and empty_secop_ii_minima:
+                        rows = []
+            offset = int(params.get("$offset", [0])[0])
+            rows = rows[offset:offset + limit]
             payload = json.dumps(rows).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -81,6 +94,24 @@ def main():
             assert {row["source_platform"] for row in response.json()} == {"SECOP_I", "SECOP_II"}
             assert all(row["is_minima_cuantia"] for row in response.json())
 
+            for modality, expected in (("menor_cuantia", "menor cuantía"), ("licitacion_publica", "licitación pública")):
+                for platform in ("SECOP_I", "SECOP_II"):
+                    offset, seen = 0, set()
+                    while offset is not None:
+                        response = client.get(url, params={"limit": 12, "offset": offset, "platform": platform, "modality": modality})
+                        response.raise_for_status()
+                        page = response.json()
+                        assert page["source"] == "live"
+                        assert all(row["source_platform"] == platform and expected in row["modalidad_de_contratacion"].lower() for row in page["tenders"])
+                        seen.update(row["secop_id"] for row in page["tenders"])
+                        following = page["next_offset"]
+                        assert following is None or following > offset
+                        offset = following
+                    assert len(seen) > 35, (platform, modality, len(seen))
+                response = client.get(url, params={"limit": 12, "modality": modality})
+                response.raise_for_status()
+                assert all(expected in row["modalidad_de_contratacion"].lower() for row in response.json())
+
             failures.add(SECOP_I)
             for _ in range(3):
                 response = client.get(url, params={"limit": 12})
@@ -93,6 +124,7 @@ def main():
             health = client.get(origin(api_port) + "/api/v1/health/circuit-breaker").json()["platforms"]
             assert health["SECOP_I"]["state"] == "OPEN"
             assert health["SECOP_II"]["state"] == "CLOSED"
+            assert client.get(url, params={"limit": 12, "offset": 12, "platform": "SECOP_I", "modality": "menor_cuantia"}).status_code == 503
             response = client.get(url, params={"platform": "SECOP_II", "limit": 5})
             response.raise_for_status()
             assert response.headers.get("x-secop-data-source") is None
@@ -103,7 +135,7 @@ def main():
             response.raise_for_status()
             assert response.headers["x-secop-data-source"] == "snapshot"
             assert response.json() and all(row["requires_secop_verification"] for row in response.json())
-        print("Slow live sources, minima for both platforms, isolated failure and marked snapshots verified.")
+        print("Slow live sources, all three modality filters, independent pagination beyond 35, isolated failure and marked snapshots verified.")
     finally:
         source.shutdown()
         source.server_close()

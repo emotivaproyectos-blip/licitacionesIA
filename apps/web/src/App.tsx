@@ -118,7 +118,7 @@ import {
 } from './services/submissionsService';
 import { RequiredDossierDoc, AttachedFileInfo, getTenderRequiredDocuments } from './services/dossierGenerator';
 import { isValidOfferPrice } from './services/offerPricing';
-import { getRupExemptModality } from './services/procurementModalities';
+import { getRupExemptModality, matchesTenderModality, type TenderModality } from './services/procurementModalities';
 import {
   supabase, signOutUser, getUserProfile, getCurrentUser,
   hasPendingProponentOnboarding, setPendingProponentOnboarding,
@@ -127,6 +127,8 @@ import type { User as SupabaseUser } from '@supabase/supabase-js';
 import { 
   TenderDTO, 
   fetchLiveTenders, 
+  fetchTenderPages,
+  type TenderPageOffsets,
   queryTenderAssistant, 
   formatFriendlyDate, 
   resolveSecopUrl,
@@ -335,7 +337,11 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [activeSector, setActiveSector] = useState<string>('todos');
   const [rawTenders, setRawTenders] = useState<TenderDTO[]>([]);
-  const [generalTenders, setGeneralTenders] = useState<TenderDTO[]>([]);
+  const [loadedTenderSelection, setLoadedTenderSelection] = useState('');
+  const [pageOffsets, setPageOffsets] = useState<TenderPageOffsets | null>(null);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState('');
+  const pagination = useRef<{ key: string; query?: string; modality: TenderModality; offsets: TenderPageOffsets; batches: number } | null>(null);
   const [tenderFeedSource, setTenderFeedSource] = useState<'live' | 'snapshot' | 'partial' | 'unavailable'>('live');
   const tenderRequest = useRef(0);
   const [isLoadingTenders, setIsLoadingTenders] = useState<boolean>(true);
@@ -692,6 +698,7 @@ function LicitiaApp({ account, startOnboarding, onAuthenticated }: {
   }, []);
 
   const [evaluatedTenders, setEvaluatedTenders] = useState<EvaluatedTender[]>([]);
+  const evaluatedTenderFeed = useRef<TenderDTO[] | null>(null);
   const [selectedTender, setSelectedTender] = useState<EvaluatedTender | null>(null);
 
   const [queryMessage, setQueryMessage] = useState<string>('');
@@ -715,30 +722,37 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     plat: 'all' | 'SECOP_I' | 'SECOP_II' = platformFilter,
     modality: ModalityOption = modalityFilter
   ) => {
+    const apiModality: TenderModality = modality === 'saved' ? 'all' : modality;
+    const key = JSON.stringify([query?.trim() || '', plat, apiModality]);
+    if (isBackground && pagination.current?.key === key && pagination.current.batches > 1) return;
     const request = ++tenderRequest.current;
+    pagination.current = null;
+    setPageOffsets(null);
+    setIsLoadingMore(false);
+    setPageError('');
     if (!isBackground) setIsLoadingTenders(true);
     else setIsSearchingLive(true);
 
     try {
-      const apiModality = modality === 'minima_cuantia' ? 'minima_cuantia' : 'all';
-      if (apiModality === 'minima_cuantia') {
-        void fetchLiveTenders(query, undefined, 35, plat, 'all').then(result => {
-          if (request === tenderRequest.current) setGeneralTenders(result.tenders);
-        }).catch(error => {
-          if (request === tenderRequest.current) console.warn('Error actualizando los contadores de modalidades:', error);
-        });
-      }
-      const { tenders, source } = await fetchLiveTenders(query, undefined, 35, plat, apiModality);
+      const firstOffsets: TenderPageOffsets = { SECOP_I: plat === 'SECOP_II' ? null : 0, SECOP_II: plat === 'SECOP_I' ? null : 0 };
+      const result = apiModality === 'all'
+        ? await fetchLiveTenders(query, undefined, 35, plat, apiModality)
+        : await fetchTenderPages(query, apiModality, firstOffsets);
       if (request !== tenderRequest.current) return;
+      const { tenders, source } = result;
       setRawTenders(tenders);
-      if (apiModality === 'all') setGeneralTenders(tenders);
+      setLoadedTenderSelection(`${plat}:${apiModality}`);
+      if ('nextOffsets' in result) {
+        pagination.current = { key, query, modality: apiModality, offsets: result.nextOffsets, batches: 1 };
+        setPageOffsets(result.nextOffsets);
+      }
       setTenderFeedSource(source);
       if (source === 'live') setLastSyncTime(new Date());
     } catch (err) {
       if (request !== tenderRequest.current) return;
       console.error('Error cargando licitaciones activas:', err);
       setRawTenders([]);
-      if (modality !== 'minima_cuantia') setGeneralTenders([]);
+      setLoadedTenderSelection(`${plat}:${apiModality}`);
       setTenderFeedSource('unavailable');
     } finally {
       if (request === tenderRequest.current) {
@@ -747,6 +761,35 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       }
     }
   }, [platformFilter, modalityFilter]);
+
+  const loadMoreTenders = async () => {
+    const current = pagination.current;
+    if (!current || isLoadingMore || isLoadingTenders || isSearchingLive) return;
+    const request = ++tenderRequest.current;
+    pagination.current = { ...current, batches: current.batches + 1 };
+    setIsLoadingMore(true);
+    setPageError('');
+    try {
+      const result = await fetchTenderPages(current.query, current.modality, current.offsets);
+      if (request !== tenderRequest.current) return;
+      setRawTenders(previous => {
+        const merged = new Map(previous.map(row => [row.secop_id, row]));
+        for (const row of result.tenders) merged.set(row.secop_id, row);
+        return [...merged.values()];
+      });
+      pagination.current = { ...current, offsets: result.nextOffsets, batches: current.batches + 1 };
+      setPageOffsets(result.nextOffsets);
+      setTenderFeedSource(result.source === 'unavailable' ? 'partial' : result.source);
+      if (result.source !== 'live') setPageError('Una fuente no respondió. Puedes reintentar para continuar con los resultados pendientes.');
+      else setLastSyncTime(new Date());
+    } catch {
+      if (request === tenderRequest.current) setPageError('No se pudo cargar la siguiente página. Reintenta en unos momentos.');
+    } finally {
+      if (request === tenderRequest.current) setIsLoadingMore(false);
+    }
+  };
+
+  const hasMoreTenders = pageOffsets !== null && Object.values(pageOffsets).some(offset => offset !== null);
 
   // Carga inicial
   useEffect(() => {
@@ -769,7 +812,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
   }, [searchTerm, activeSector, platformFilter, modalityFilter, loadOfficialTenders, company.nit]);
 
   useEffect(() => {
-    if (isLoadingTenders || isSearchingLive || modalityFilter === 'saved') return;
+    if (isLoadingTenders || isSearchingLive || isLoadingMore || modalityFilter === 'saved') return;
     const delay = tenderFeedSource === 'live' ? 120_000 : 45_000;
     const timer = setTimeout(() => {
       if (document.visibilityState === 'visible') {
@@ -786,7 +829,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', refreshOnVisible);
     };
-  }, [isLoadingTenders, isSearchingLive, tenderFeedSource, searchTerm, platformFilter, modalityFilter, loadOfficialTenders]);
+  }, [isLoadingTenders, isSearchingLive, isLoadingMore, tenderFeedSource, searchTerm, platformFilter, modalityFilter, loadOfficialTenders]);
 
   // Manejo de filtros rápidos por sector
   const handleSectorChange = (sector: string, searchKey?: string) => {
@@ -1127,6 +1170,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
     });
 
     evaluated.sort((a, b) => b.compatibility_score - a.compatibility_score);
+    evaluatedTenderFeed.current = rawTenders;
     setEvaluatedTenders(evaluated);
     
     // Mantener la selección actual o asignar una ya evaluada / permitida por el plan
@@ -1321,15 +1365,7 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           return false;
         }
         // 3. Filtro de modalidad
-        const text = `${t.contract_type || ''} ${t.modalidad_de_contratacion || ''}`.toLowerCase();
-        if (modalityFilter === 'minima_cuantia') {
-          const isMin = getRupExemptModality(t) === 'minima_cuantia';
-          if (!isMin) return false;
-        } else if (modalityFilter === 'menor_cuantia') {
-          if (!text.includes('menor cuantía') && !text.includes('menor cuantia') && !text.includes('abreviada')) return false;
-        } else if (modalityFilter === 'licitacion_publica') {
-          if (!text.includes('licitación') && !text.includes('licitacion') && !text.includes('pública') && !text.includes('publica')) return false;
-        }
+        if (!matchesTenderModality(t, modalityFilter)) return false;
       }
       // 4. Filtro de sector si está seleccionado
       if (activeSector !== 'todos') {
@@ -1347,26 +1383,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
       return true;
     });
   }, [feedEvaluations, filterTab, platformFilter, modalityFilter, activeSector, savedTenderIds]);
-
-  // Contadores reales para los botones de modalidad
-  const modalityCounts = useMemo(() => {
-    let minima = 0;
-    let menor = 0;
-    let licitacion = 0;
-    generalTenders.forEach(t => {
-      const text = `${t.contract_type || ''} ${t.modalidad_de_contratacion || ''}`.toLowerCase();
-      if (getRupExemptModality(t) === 'minima_cuantia') minima++;
-      else if (text.includes('menor cuantía') || text.includes('menor cuantia') || text.includes('abreviada')) menor++;
-      else if (text.includes('licitación') || text.includes('licitacion') || text.includes('pública') || text.includes('publica')) licitacion++;
-    });
-    return {
-      all: generalTenders.length,
-      minimaCuantia: modalityFilter === 'minima_cuantia' && !isLoadingTenders
-        ? rawTenders.filter(t => getRupExemptModality(t) === 'minima_cuantia').length : minima,
-      menorCuantia: menor,
-      licitacionPublica: licitacion
-    };
-  }, [generalTenders, rawTenders, modalityFilter, isLoadingTenders]);
 
   // Lista ordenada de licitaciones según el selector de ordenamiento
   const sortedAndFilteredTenders = useMemo(() => {
@@ -1656,7 +1672,6 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
                   }
                   handleModalityChange(m);
                 }}
-                counts={modalityCounts}
                 platformFilter={platformFilter}
                 onPlatformChange={handlePlatformChange}
                 matchFilter={filterTab}
@@ -1711,6 +1726,12 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
           {/* BARRA DE RESULTADOS Y SELECTOR DE VISTA */}
           <ResultsControlBar
             totalResults={sortedAndFilteredTenders.length}
+            isLoading={!browsingSavedTenders && (
+              isLoadingTenders || isSearchingLive
+              || loadedTenderSelection !== `${platformFilter}:${modalityFilter}`
+              || evaluatedTenderFeed.current !== rawTenders
+            )}
+            unavailable={!browsingSavedTenders && tenderFeedSource === 'unavailable'}
             currentSort={sortOption}
             onSortChange={setSortOption}
             viewMode={viewMode}
@@ -1850,6 +1871,17 @@ Puedo responder con fundamentación jurídica sobre **requisitos habilitantes, u
                 className="px-4 py-2 rounded-xl bg-[#0B5FFF] hover:bg-[#084BD6] text-white text-xs font-semibold shadow-xs"
               >
                 Restablecer Filtros
+              </button>
+            </div>
+          )}
+          {!browsingSavedTenders && !isLoadingTenders && hasMoreTenders && (
+            <div className="flex flex-col items-center gap-2 py-6">
+              <p className="text-xs text-slate-500 dark:text-slate-400">{rawTenders.length} procesos cargados. Puedes seguir consultando las páginas disponibles.</p>
+              {pageError && <p role="status" className="text-sm text-slate-600 dark:text-slate-300">{pageError}</p>}
+              <button type="button" onClick={loadMoreTenders} disabled={isLoadingMore || isSearchingLive}
+                className="flex items-center gap-2 rounded-xl border border-[#E4EAF3] bg-white px-5 py-2.5 text-sm font-semibold text-[#0B5FFF] hover:border-blue-300 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800">
+                {isLoadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
+                {isLoadingMore ? 'Consultando SECOP...' : 'Cargar más resultados'}
               </button>
             </div>
           )}

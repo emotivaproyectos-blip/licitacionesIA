@@ -4,7 +4,7 @@ use laravel::redis;
 use tokio::time::timeout;
 
 use crate::core::cache::LocalCache;
-use super::{SecopTender, TenderQuery, apply_limit};
+use super::{SecopTender, TenderModality, TenderQuery, apply_limit};
 
 const SNAPSHOT_KEY: &str = "secop:rust_snapshot";
 const LEGACY_SNAPSHOT_KEY: &str = "secop:latest_snapshot";
@@ -16,10 +16,16 @@ const TTL: u64 = 86_400;
 const REDIS_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn platform_key(query: &TenderQuery<'_>) -> &'static str {
-    if query.minima_cuantia && query.platform == "SECOP_I" { MINIMA_SECOP_I_SNAPSHOT }
-    else if query.minima_cuantia { MINIMA_SNAPSHOT_KEY }
-    else if query.platform == "SECOP_I" { SECOP_I_SNAPSHOT }
-    else { SECOP_II_SNAPSHOT }
+    match (query.modality, query.platform) {
+        (TenderModality::Minima, "SECOP_I") => MINIMA_SECOP_I_SNAPSHOT,
+        (TenderModality::Minima, _) => MINIMA_SNAPSHOT_KEY,
+        (TenderModality::Menor, "SECOP_I") => "secop:menor_snapshot:SECOP_I",
+        (TenderModality::Menor, _) => "secop:menor_snapshot:SECOP_II",
+        (TenderModality::Licitacion, "SECOP_I") => "secop:licitacion_snapshot:SECOP_I",
+        (TenderModality::Licitacion, _) => "secop:licitacion_snapshot:SECOP_II",
+        (TenderModality::All, "SECOP_I") => SECOP_I_SNAPSHOT,
+        (TenderModality::All, _) => SECOP_II_SNAPSHOT,
+    }
 }
 
 pub async fn remember(local: &LocalCache, rows: &[SecopTender], shared_redis: bool, query: &TenderQuery<'_>) {
@@ -53,7 +59,7 @@ pub async fn recover(local: &LocalCache, query: &TenderQuery<'_>, shared_redis: 
     rows.retain(|row| {
         let tender = &row.tender;
         tender.source_platform == query.platform
-            && (!query.minima_cuantia || tender.is_minima())
+            && tender.matches_modality(query.modality)
             && department.as_ref().is_none_or(|value| tender.department.to_lowercase().contains(value))
             && search.as_ref().is_none_or(|value| {
                 [&tender.title, &tender.entity_name, &tender.process_number, &tender.secop_id].iter()
@@ -88,18 +94,15 @@ async fn read_snapshot(local: &LocalCache, shared_redis: bool, key: &str) -> Opt
 }
 
 async fn snapshot(local: &LocalCache, shared_redis: bool, query: &TenderQuery<'_>) -> Option<Vec<SecopTender>> {
-    let keys = if query.minima_cuantia && query.platform == "SECOP_I" {
-        vec![MINIMA_SECOP_I_SNAPSHOT, SECOP_I_SNAPSHOT, SNAPSHOT_KEY, LEGACY_SNAPSHOT_KEY]
-    } else if query.minima_cuantia {
-        vec![MINIMA_SNAPSHOT_KEY, SECOP_II_SNAPSHOT, SNAPSHOT_KEY, LEGACY_SNAPSHOT_KEY]
-    } else {
-        vec![platform_key(query), SNAPSHOT_KEY, LEGACY_SNAPSHOT_KEY]
-    };
+    let general_key = if query.platform == "SECOP_I" { SECOP_I_SNAPSHOT } else { SECOP_II_SNAPSHOT };
+    let mut keys = vec![platform_key(query)];
+    if query.modality != TenderModality::All { keys.push(general_key); }
+    keys.extend([SNAPSHOT_KEY, LEGACY_SNAPSHOT_KEY]);
     for key in keys {
         if let Some(mut rows) = read_snapshot(local, shared_redis, key).await {
             rows.retain(|row| row.tender.source_platform == query.platform
-                && (!query.minima_cuantia || row.tender.is_minima()));
-            if query.minima_cuantia {
+                && row.tender.matches_modality(query.modality));
+            if query.modality == TenderModality::Minima {
                 for row in &mut rows {
                     row.tender.is_minima_cuantia = true;
                 }

@@ -14,7 +14,7 @@ use url::form_urlencoded;
 
 use crate::core::{query::parse_limit, rate_limiter::RateLimiter};
 use super::secop::feed_cache::{self, Feed};
-use super::secop::{FeedSource, SecopSource, Tender, TenderQuery, feed_response};
+use super::secop::{FeedSource, SecopSource, Tender, TenderModality, TenderQuery, feed_response};
 
 mod evaluate;
 mod matching;
@@ -27,6 +27,18 @@ struct TenderResponse {
     tender: Tender,
     compatibility_score: Option<f64>,
     verdict: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TenderPage {
+    tenders: Vec<TenderResponse>,
+    next_offset: Option<i64>,
+}
+
+fn respond(page: TenderPage, source: FeedSource, paginated: bool) -> Response {
+    if !paginated { return feed_response(page.tenders, source); }
+    let source_name = match source { FeedSource::Live => "live", FeedSource::Snapshot => "snapshot", FeedSource::Partial => "partial" };
+    feed_response(json!({"tenders": page.tenders, "next_offset": page.next_offset, "source": source_name}), source)
 }
 
 pub fn routes(route: &mut Router, source: &SecopSource, use_redis: bool) {
@@ -45,7 +57,7 @@ async fn list_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
         .filter(|(key, _)| {
             matches!(
                 key.as_ref(),
-                "status" | "min_budget" | "department" | "q" | "platform" | "modality" | "limit"
+                "status" | "min_budget" | "department" | "q" | "platform" | "modality" | "limit" | "offset"
             )
         })
         .collect();
@@ -70,12 +82,19 @@ async fn list_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
         Ok(limit) => limit,
         Err(response) => return response,
     };
+    let offset = if let Some(value) = query.get("offset") {
+        match value.parse::<i64>() {
+            Ok(offset) if offset >= 0 && (1..=100).contains(&limit) && matches!(query["platform"].as_ref(), "SECOP_I" | "SECOP_II") => Some(offset),
+            _ => return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "La paginación requiere una plataforma SECOP I o II, offset no negativo y limit entre 1 y 100."}))).into_response(),
+        }
+    } else { None };
     let filters = TenderQuery {
         limit,
         department: query.get("department").map(|value| value.as_ref()),
         search: query.get("q").map(|value| value.as_ref()),
         platform: query["platform"].as_ref(),
-        minima_cuantia: query.get("modality").is_some_and(|value| value.to_ascii_lowercase().contains("minima")),
+        modality: TenderModality::parse(query.get("modality").map(AsRef::as_ref)),
+        offset,
     };
     let source_query = form_urlencoded::Serializer::new(String::new())
         .extend_pairs(&query)
@@ -83,9 +102,9 @@ async fn list_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
     let cache_key = Feed::Tenders.key(&format!("{budget}:{source_query}"), use_redis).await;
 
     if let Some(key) = &cache_key
-        && let Some(tenders) = feed_cache::get::<Vec<TenderResponse>>(&source.local_cache, key, use_redis).await
+        && let Some(page) = feed_cache::get::<TenderPage>(&source.local_cache, key, use_redis).await
     {
-        return Json(tenders).into_response();
+        return respond(page, FeedSource::Live, offset.is_some());
     }
 
     let feed = match source.fetch(&filters).await {
@@ -103,8 +122,9 @@ async fn list_tenders(source: &SecopSource, raw_query: &str, use_redis: bool) ->
             verdict: None,
         })
         .collect();
+    let page = TenderPage { tenders, next_offset: feed.next_offset };
     if feed.source == FeedSource::Live && let Some(key) = &cache_key {
-        feed_cache::put(&source.local_cache, key, &tenders, use_redis).await;
+        feed_cache::put(&source.local_cache, key, &page, use_redis).await;
     }
-    feed_response(tenders, feed.source)
+    respond(page, feed.source, offset.is_some())
 }

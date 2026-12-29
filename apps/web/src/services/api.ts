@@ -8,7 +8,7 @@ import {
   formatProcurementDescription, 
   formatEntityName 
 } from '../lib/procurementTextFormatter';
-import { getRupExemptModality } from './procurementModalities';
+import { getRupExemptModality, matchesTenderModality, type TenderModality } from './procurementModalities';
 
 export interface TenderDTO {
   id: string;
@@ -251,15 +251,20 @@ interface ClientCacheEntry<T> {
 export interface TenderFeedResult {
   tenders: TenderDTO[];
   source: 'live' | 'snapshot' | 'partial' | 'unavailable';
+  nextOffset?: number | null;
 }
 
-const clientTendersCache = new Map<string, ClientCacheEntry<TenderDTO[]>>();
+const clientTendersCache = new Map<string, ClientCacheEntry<TenderFeedResult>>();
 const pendingTenders = new Map<string, Promise<TenderFeedResult>>();
 const CLIENT_CACHE_TTL_MS = 60 * 1000; // 60 segundos de validez en memoria
 const BACKEND_TIMEOUT_MS = 38_000;
 const SODA_TIMEOUT_MS = 30_000;
 
 export function getClientCachedTenders(key: string): TenderDTO[] | null {
+  return getClientCachedFeed(key)?.tenders ?? null;
+}
+
+function getClientCachedFeed(key: string): TenderFeedResult | null {
   const entry = clientTendersCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.timestamp > CLIENT_CACHE_TTL_MS) {
@@ -269,12 +274,12 @@ export function getClientCachedTenders(key: string): TenderDTO[] | null {
   return entry.data;
 }
 
-export function setClientCachedTenders(key: string, data: TenderDTO[]): void {
+export function setClientCachedTenders(key: string, data: TenderDTO[], nextOffset?: number | null): void {
   if (clientTendersCache.size >= 50) {
     const oldestKey = clientTendersCache.keys().next().value;
     if (oldestKey) clientTendersCache.delete(oldestKey);
   }
-  clientTendersCache.set(key, { data, timestamp: Date.now() });
+  clientTendersCache.set(key, { data: { tenders: data, source: 'live', nextOffset }, timestamp: Date.now() });
 }
 
 export function clearClientTendersCache(): void {
@@ -290,16 +295,17 @@ export async function fetchLiveTenders(
   department?: string, 
   limit: number = 35,
   platform: 'all' | 'SECOP_I' | 'SECOP_II' = 'all',
-  modality?: 'all' | 'minima_cuantia'
+  modality?: TenderModality,
+  offset?: number
 ): Promise<TenderFeedResult> {
-  const cacheKey = `tenders:${platform}:${modality || 'all'}:${department?.trim().toLowerCase() || 'all'}:${query?.trim().toLowerCase() || 'all'}:${limit}`;
-  const localCached = getClientCachedTenders(cacheKey);
+  const cacheKey = `tenders:${platform}:${modality || 'all'}:${department?.trim().toLowerCase() || 'all'}:${query?.trim().toLowerCase() || 'all'}:${limit}:${offset ?? 'initial'}`;
+  const localCached = getClientCachedFeed(cacheKey);
   if (localCached) {
-    return { tenders: localCached, source: 'live' };
+    return localCached;
   }
   const pending = pendingTenders.get(cacheKey);
   if (pending) return pending;
-  const request = requestLiveTenders(cacheKey, query, department, limit, platform, modality);
+  const request = requestLiveTenders(cacheKey, query, department, limit, platform, modality, offset);
   pendingTenders.set(cacheKey, request);
   try {
     return await request;
@@ -314,7 +320,8 @@ async function requestLiveTenders(
   department: string | undefined,
   limit: number,
   platform: 'all' | 'SECOP_I' | 'SECOP_II',
-  modality?: 'all' | 'minima_cuantia'
+  modality?: TenderModality,
+  offset?: number
 ): Promise<TenderFeedResult> {
   // La API distingue una consulta vacía de una caída sin captura disponible.
   try {
@@ -322,6 +329,7 @@ async function requestLiveTenders(
     params.set('limit', String(limit));
     params.set('platform', platform);
     if (modality) params.set('modality', modality);
+    if (offset !== undefined) params.set('offset', String(offset));
     if (query && query.trim()) params.set('q', query.trim());
     if (department && department.trim()) params.set('department', department.trim());
 
@@ -330,12 +338,15 @@ async function requestLiveTenders(
     });
     if (res.ok) {
       const data = await res.json();
-      if (Array.isArray(data)) {
+      const paginated = offset !== undefined;
+      const rows = paginated ? data?.tenders : data;
+      if (Array.isArray(rows)) {
         const header = res.headers.get('X-SECOP-Data-Source');
         const source = header === 'snapshot' || header === 'partial' ? header : 'live';
-        const tenders = normalizeAndFilterActive(data).slice(0, limit);
-        if (source === 'live') setClientCachedTenders(cacheKey, tenders);
-        return { tenders, source };
+        const tenders = normalizeAndFilterActive(rows).filter(row => matchesTenderModality(row, modality || 'all')).slice(0, limit);
+        const nextOffset = paginated && Number.isSafeInteger(data.next_offset) && data.next_offset > offset ? data.next_offset : null;
+        if (source === 'live') setClientCachedTenders(cacheKey, tenders, nextOffset);
+        return { tenders, source, nextOffset };
       }
     }
   } catch (backendError) {
@@ -348,6 +359,7 @@ async function requestLiveTenders(
   const querySecopII = platform === 'all' || platform === 'SECOP_II';
   const querySecopI = platform === 'all' || platform === 'SECOP_I';
   let successfulSources = 0;
+  let nextOffset: number | null = null;
   const nowIso = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString().slice(0, 19) + '.000';
 
   // 2.1 Consulta a SECOP II (si platform es 'all' o 'SECOP_II')
@@ -356,7 +368,8 @@ async function requestLiveTenders(
     try {
       const sodaParams = new URLSearchParams();
       sodaParams.set('$limit', String(limit));
-      sodaParams.set('$order', 'fecha_de_publicacion_del DESC, id_del_proceso DESC');
+      sodaParams.set('$order', offset === undefined ? 'fecha_de_publicacion_del DESC, id_del_proceso DESC' : 'fecha_de_publicacion_del DESC, id_del_proceso DESC, :id DESC');
+      if (offset !== undefined) sodaParams.set('$offset', String(offset));
       
       const whereClauses = [
         `fecha_de_recepcion_de > '${nowIso}'`,
@@ -368,6 +381,7 @@ async function requestLiveTenders(
       if (modality === 'minima_cuantia') {
         whereClauses.push("modalidad_de_contratacion in ('Mínima cuantía', 'Minima cuantia', 'Mínima Cuantía')");
       }
+      if (modality === 'menor_cuantia' || modality === 'licitacion_publica') whereClauses.push(sodaModalityCondition(modality));
 
       if (department && department.trim()) whereClauses.push(`departamento_entidad='${department.trim().replace(/'/g, "''")}'`);
       sodaParams.set('$where', whereClauses.join(' AND '));
@@ -380,6 +394,7 @@ async function requestLiveTenders(
         const rawData = await res.json();
         if (Array.isArray(rawData)) {
           secopII.push(...parseRawSodaSecop2(rawData));
+          if (offset !== undefined && rawData.length >= limit) nextOffset = offset + rawData.length;
           successfulSources++;
         }
       }
@@ -394,7 +409,8 @@ async function requestLiveTenders(
     try {
       const sodaParams1 = new URLSearchParams();
       sodaParams1.set('$limit', String(limit));
-      sodaParams1.set('$order', 'fecha_de_cargue_en_el_secop DESC');
+      sodaParams1.set('$order', offset === undefined ? 'fecha_de_cargue_en_el_secop DESC' : 'fecha_de_cargue_en_el_secop DESC, numero_de_constancia DESC, uid DESC');
+      if (offset !== undefined) sodaParams1.set('$offset', String(offset));
       
       const whereClauses1 = [
         "estado_del_proceso in ('Convocado', 'Publicado', 'En proceso', 'Presentación de ofertas', 'Abierto')"
@@ -402,6 +418,7 @@ async function requestLiveTenders(
       if (modality === 'minima_cuantia') {
         whereClauses1.push("modalidad_de_contratacion in ('Contratación Mínima Cuantía', 'Contratación mínima cuantía', 'Contratacion Minima Cuantia', 'Mínima Cuantía', 'Mínima cuantía', 'Minima Cuantia', 'Minima cuantia')");
       }
+      if (modality === 'menor_cuantia' || modality === 'licitacion_publica') whereClauses1.push(sodaModalityCondition(modality, 'SECOP_I'));
       if (department && department.trim()) whereClauses1.push(`departamento_entidad='${department.trim().replace(/'/g, "''")}'`);
       sodaParams1.set('$where', whereClauses1.join(' AND '));
       if (query && query.trim()) sodaParams1.set('$q', query.trim());
@@ -413,6 +430,7 @@ async function requestLiveTenders(
         const rawData1 = await res1.json();
         if (Array.isArray(rawData1)) {
           secopI.push(...parseRawSodaSecop1(rawData1));
+          if (offset !== undefined && rawData1.length >= limit) nextOffset = offset + rawData1.length;
           successfulSources++;
         }
       }
@@ -433,7 +451,7 @@ async function requestLiveTenders(
 
   const activeResults = results.filter(item => {
     if (platform !== 'all' && item.source_platform !== platform) return false;
-    if (modality === 'minima_cuantia' && getRupExemptModality(item) !== 'minima_cuantia') return false;
+    if (!matchesTenderModality(item, modality || 'all')) return false;
     try {
       if (!item.closing_date) return false;
       const closeDate = new Date(item.closing_date);
@@ -448,8 +466,31 @@ async function requestLiveTenders(
   }
   const tenders = activeResults.slice(0, limit);
   const complete = successfulSources === Number(querySecopI) + Number(querySecopII);
-  if (complete) setClientCachedTenders(cacheKey, tenders);
-  return { tenders, source: complete ? 'live' : 'partial' };
+  if (complete) setClientCachedTenders(cacheKey, tenders, nextOffset);
+  return { tenders, source: complete ? 'live' : 'partial', nextOffset };
+}
+
+function sodaModalityCondition(modality: 'menor_cuantia' | 'licitacion_publica', platform: 'SECOP_I' | 'SECOP_II' = 'SECOP_II'): string {
+  if (platform === 'SECOP_I') return modality === 'menor_cuantia' ? "id_modalidad = '11'" : "id_modalidad = '1'";
+  return modality === 'menor_cuantia'
+    ? "modalidad_de_contratacion in ('Selección Abreviada de Menor Cuantía', 'Selección abreviada de menor cuantía', 'Selección Abreviada Menor Cuantía', 'Selección abreviada menor cuantía', 'Seleccion Abreviada de Menor Cuantia', 'Seleccion Abreviada Menor Cuantia', 'Seleccion Abreviada Menor Cuantia Sin Manifestacion Interes', 'Selección Abreviada de Menor Cuantía Sin Manifestación de Interés')"
+    : "modalidad_de_contratacion in ('Licitación Pública', 'Licitación pública', 'Licitacion Publica', 'Licitacion publica', 'Licitación pública Obra Publica', 'Licitación Pública Obra Pública', 'Licitación Pública Acuerdo Marco de Precios')";
+}
+
+export type TenderPageOffsets = Record<'SECOP_I' | 'SECOP_II', number | null>;
+
+export async function fetchTenderPages(query: string | undefined, modality: TenderModality, offsets: TenderPageOffsets) {
+  const platforms = (['SECOP_II', 'SECOP_I'] as const).filter(platform => offsets[platform] !== null);
+  const pages = await Promise.all(platforms.map(async platform => ({ platform, result: await fetchLiveTenders(query, undefined, 35, platform, modality, offsets[platform]!) })));
+  const nextOffsets = { ...offsets };
+  const available = pages.filter(({ result }) => result.source !== 'unavailable');
+  const live = pages.filter(({ result }) => result.source === 'live').length;
+  for (const { platform, result } of pages) {
+    if (result.source === 'live') nextOffsets[platform] = result.nextOffset ?? null;
+  }
+  const rows = available.flatMap(({ result }) => result.tenders);
+  const source: TenderFeedResult['source'] = live === pages.length ? 'live' : live > 0 ? 'partial' : available.length ? 'snapshot' : 'unavailable';
+  return { tenders: rows, source, nextOffsets };
 }
 
 function parseRawSodaSecop1(rawData: any[]): TenderDTO[] {
